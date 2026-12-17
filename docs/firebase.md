@@ -4,8 +4,10 @@ Status, December 2026: built, not yet released. Requests, replies and the
 event stream are read and written in `src/firebase.rs`, sent over HTTPS by
 `src/cloud.rs`, and routed between Firebase and Gmail by `src/carrier.rs`.
 The security rules are in `firebase/database.rules.json`. Checked against the
-live project: sign-in errors and a locked database for anonymous reads.
-Sign-up, verification and a chat between two accounts are still to be run.
+live project: sign-in errors and a locked database for anonymous reads. The
+rules as published passed the Rules Playground cases listed under Security
+rules, including an address with several dots. Sign-up, verification and a
+chat between two accounts are still to be run.
 
 ## Why
 
@@ -63,7 +65,9 @@ multi-path update.
 To check before relying on them: in the console's Rules Playground, a read of
 someone else's inbox fails; a chat message from a stranger fails; an
 invitation from a stranger succeeds; a message with another user's `from`
-fails; a write from an unverified account fails.
+fails; a write from an unverified account fails; a user whose address has
+several dots (`a.b.c@gmail.com`) can write `/emailToUid/a,b,c@gmail,com`, and
+nobody else can write that key. All of these passed on 18 December 2026.
 
 ## Signing in
 
