@@ -20,6 +20,7 @@ Hermes is a terminal messenger that carries plain-text chat messages, one-to-one
 ## Requirements
 
 - A Gmail account with 2-Step Verification turned on, an app password created for Hermes, and IMAP access enabled in Gmail settings.
+- Gmail's **All Mail** must be visible over IMAP (Settings → See all settings → Labels → All Mail → "Show in IMAP"), which is Gmail's default. Hermes reads it to find both chat mail and replies from friends written in a mail app. If it is hidden, Hermes reads the `Hermes` label, then `INBOX`, and may miss replies filed elsewhere.
 - Recommended: a Gmail filter for your `yourname+hermes@gmail.com` address that skips the inbox and applies the label `Hermes`.
 
 ## Usage

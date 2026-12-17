@@ -1,10 +1,14 @@
 //! Helpers for the receiving side of `hermes watch`, the chat window.
 //!
 //! The watch loop itself lives in [`crate::transport`]: it keeps one IMAP
-//! connection in IDLE, fetches chat mail newer than the last one seen when
-//! the server reports a change, and reconnects with growing delays when the
-//! connection drops. Typed input is handled by [`crate::chat`] and `main`.
-//! This module holds the parts that need no network.
+//! connection in IDLE, fetches mail newer than the last one seen when the
+//! server reports a change, and reconnects with growing delays when the
+//! connection drops. "Chat mail" here means Hermes mail (with the marker
+//! header) or any mail from a saved friend, which is how replies written in
+//! a mail app are found; [`chat_criteria`] builds that search and
+//! [`should_show`] / [`shown_in_inbox`] decide what is displayed. Typed input
+//! is handled by [`crate::chat`] and `main`. This module holds the parts that
+//! need no network.
 
 use std::time::Duration;
 

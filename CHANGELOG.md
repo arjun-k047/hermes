@@ -4,7 +4,7 @@ All notable changes to Hermes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.2.0] - unreleased
+## [0.2.0] - 2026-12-17
 
 ### Added
 
@@ -12,7 +12,7 @@ All notable changes to Hermes are listed here. The format follows
   IDLE and prints new chat messages as they arrive, in the inbox format, with
   the terminal bell (`--quiet` turns it off).
   - Only messages whose From address is a saved friend are shown; `--all`
-    shows messages from anyone.
+    shows Hermes mail from anyone (ordinary mail stays friends-only).
   - IDLE is renewed every ten minutes; dropped connections are retried after
     5 s, doubling up to one minute, and messages that arrived meanwhile are
     shown after reconnecting. A rejected login stops the command.
@@ -68,5 +68,5 @@ All notable changes to Hermes are listed here. The format follows
   app password is never written there.
 - MIT license.
 
-[0.2.0]: https://github.com/arjun-k047/hermes/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/arjun-k047/hermes/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/arjun-k047/hermes/releases/tag/v0.1.0

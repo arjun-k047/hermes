@@ -23,9 +23,12 @@ pub const SMTP_HOST: &str = "smtp.gmail.com";
 /// Gmail SMTP submission port for implicit TLS.
 pub const SMTP_PORT: u16 = 465;
 
-/// IMAP folder that the user's Gmail filter files chat mail into.
+/// Gmail label that the user's mail filter files chat mail into.
+///
+/// Hermes reads the folder marked `\All` (Gmail's All Mail) when the server
+/// lists one; this label is the first fallback when it does not.
 pub const HERMES_FOLDER: &str = "Hermes";
-/// Folder used when the Hermes label does not exist yet.
+/// Last folder tried, when neither All Mail nor the Hermes label can be opened.
 pub const FALLBACK_FOLDER: &str = "INBOX";
 
 /// Service name under which the app password is stored in the OS keyring.
