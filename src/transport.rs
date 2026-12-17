@@ -67,7 +67,13 @@ fn tls_connector() -> Result<TlsConnector> {
 impl Transport for GmailTransport {
     async fn send(&self, message: &OutgoingMessage) -> Result<()> {
         let raw = message::build(message)?;
-        let envelope = Envelope::new(Some(message.from.parse()?), vec![message.to.parse()?])?;
+        // One envelope lists every recipient, so all of them receive the same mail.
+        let recipients = message
+            .to
+            .iter()
+            .map(|address| address.parse())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let envelope = Envelope::new(Some(message.from.parse()?), recipients)?;
         let mailer = AsyncSmtpTransport::<Tokio1Executor>::relay(SMTP_HOST)?
             .port(SMTP_PORT)
             .credentials(Credentials::new(self.account.clone(), self.password.clone()))

@@ -1,8 +1,8 @@
 # Hermes
 
-Hermes is a one-to-one terminal messenger that carries plain-text chat messages as ordinary email through each person's own mail account. There is no Hermes server: both people run Hermes, and their mail provider delivers the messages.
+Hermes is a terminal messenger that carries plain-text chat messages, one-to-one or to a small group, as ordinary email through each person's own mail account. There is no Hermes server: both people run Hermes, and their mail provider delivers the messages.
 
-**Status:** phase 1, a command-line prototype. Encryption, the chat screen and contact handling are planned for later phases.
+**Status:** a command-line prototype with nicknames, friends and group messages. Encryption, invitations, local history and the chat screen are planned for later phases.
 
 ## How it works
 
@@ -19,23 +19,46 @@ Hermes is a one-to-one terminal messenger that carries plain-text chat messages 
 ## Usage
 
 ```sh
-# Once: save your app password in the system keyring (prompted, not echoed)
-# and remember your address as the default account
-hermes setup you@example.com
+# Once: save your app password in the system keyring (prompted, not echoed),
+# remember your address, and set the nickname others see (asked for, or --name)
+hermes setup you@example.com --name "Alice"
 
-# Send a message; everything after the address is the message, no quotes needed
+# Save friends under short nicknames, and list them
+hermes add bob bob@example.com
+hermes add carol carol@example.com
+hermes friends
+
+# Send a message; everything after the recipients is the message, no quotes needed
+hermes s bob hello there
 hermes s friend@example.com hello there
+
+# Send one message to several people, or create a named group
+hermes s bob,carol dinner at 8?
+hermes group team bob,carol
+hermes s team stand-up in 5 minutes
 
 # Show the 20 most recent chat messages (-n to change the count)
 hermes i
 
-# Remove an address's saved app password (and its default-account setting)
+# Remove a friend or group, or an address's saved app password
+hermes rm bob
 hermes rm you@example.com
 ```
 
-`s`, `i` and `rm` are short for `send`, `inbox` and `remove`. `hermes remove` deletes the address's app password from the system keyring and, if that address is the saved default account, clears the default; it reports what it removed, or that nothing was saved for the address. Recipients need a full address; a plain address is sent to its `+hermes` form.
+`s`, `i` and `rm` are short for `send`, `inbox` and `remove`. Addresses are sent to their `+hermes` form.
 
-`hermes setup` stores only the account address in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). To use another account for one command, pass `--account` before the recipient, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
+### Nicknames, friends and groups
+
+- **Your nickname** is sent as the display name of your From address, so recipients see it in their inbox. Inbox shows a sender's own nickname when their mail carries one, otherwise your nickname for that friend, otherwise the address.
+- **Friends** map a nickname (letters, digits, `-`, `_` or `.`) to an address. Recipients can be nicknames, group names or full addresses, separated by commas.
+- **Group messages** are one mail with every recipient in `To`, so replies stay in one conversation. A message sent to a named group carries an `X-Hermes-Group` header; inbox marks group messages with the group name, or lists the other recipients.
+- **`hermes remove`** removes a friend (also from every group; a group left empty is deleted) or a group by name. Given an address, it deletes that address's app password from the system keyring and, if it is the saved default account, clears the default. It reports what it removed, or that nothing was saved.
+
+Names and message text from other people are shown with control characters removed, so mail cannot send escape sequences to your terminal.
+
+### Settings file
+
+`hermes setup`, `hermes add` and `hermes group` store your default account, nickname, friends and groups in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). The app password is never stored there. To use another account for one command, pass `--account` before the recipients, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
 
 ## Security notes
 

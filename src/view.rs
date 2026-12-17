@@ -1,0 +1,207 @@
+//! Plain-text rendering of chat messages for the terminal.
+//!
+//! Names and message text come from other people's mail, so everything is
+//! passed through [`clean`] before printing: control characters, including
+//! the escape sequences a terminal would act on, are removed.
+
+use crate::config::{Settings, base_address};
+use crate::contacts::nickname_for;
+use crate::message::ChatMessage;
+
+/// Removes control characters from `text`, keeping line breaks and tabs.
+pub fn clean(text: &str) -> String {
+    text.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
+}
+
+/// Returns how a sender is shown: their own nickname if the mail carries one,
+/// otherwise the user's nickname for that friend, otherwise the address.
+pub fn sender_label(message: &ChatMessage, settings: &Settings) -> String {
+    let own_name = message
+        .from_name
+        .as_deref()
+        .map(|name| clean(name).trim().to_owned())
+        .filter(|name| !name.is_empty());
+    own_name
+        .or_else(|| nickname_for(settings, &message.from).map(str::to_owned))
+        .unwrap_or_else(|| clean(&message.from))
+}
+
+/// Describes a message sent to several people, or `None` for a one-to-one message.
+///
+/// A named group is shown by its name; otherwise the other recipients are
+/// listed by nickname or address, with the user's own address shown as "you".
+pub fn group_label(message: &ChatMessage, settings: &Settings, own_account: &str) -> Option<String> {
+    if let Some(group) = &message.group {
+        return Some(format!("group {group}"));
+    }
+    if message.to.len() < 2 {
+        return None;
+    }
+    let sender = base_address(&message.from);
+    let own = base_address(own_account);
+    let others: Vec<String> = message
+        .to
+        .iter()
+        .map(|address| base_address(address))
+        .filter(|address| *address != sender)
+        .map(|address| {
+            if address == own {
+                "you".to_owned()
+            } else {
+                nickname_for(settings, &address).map_or_else(|| clean(&address), str::to_owned)
+            }
+        })
+        .collect();
+    Some(format!("group with {}", others.join(", ")))
+}
+
+/// Formats one inbox line: date, sender, optional group, then the message text.
+pub fn inbox_line(message: &ChatMessage, settings: &Settings, own_account: &str) -> String {
+    let date = message.date.as_deref().unwrap_or("unknown date");
+    let sender = sender_label(message, settings);
+    let body = clean(&message.body);
+    match group_label(message, settings, own_account) {
+        Some(group) => format!("[{date}] {sender} ({group}): {body}"),
+        None => format!("[{date}] {sender}: {body}"),
+    }
+}
+
+/// Lists the user's own nickname, friends and groups for `hermes friends`.
+pub fn friends_listing(settings: &Settings) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(account) = &settings.account {
+        match &settings.name {
+            Some(name) => lines.push(format!("You: {name} <{account}>")),
+            None => lines.push(format!("You: {account}")),
+        }
+    }
+    let width = settings.friends.keys().chain(settings.groups.keys()).map(String::len).max().unwrap_or(0);
+    if settings.friends.is_empty() {
+        lines.push("No friends saved yet; add one with `hermes add <nickname> <address>`.".to_owned());
+    } else {
+        lines.push("Friends:".to_owned());
+        for (nickname, address) in &settings.friends {
+            lines.push(format!("  {nickname:<width$}  {address}"));
+        }
+    }
+    if !settings.groups.is_empty() {
+        lines.push("Groups:".to_owned());
+        for (name, members) in &settings.groups {
+            lines.push(format!("  {name:<width$}  {}", members.join(", ")));
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        let mut settings = Settings::default();
+        settings.friends.insert("bob".into(), "bob@example.com".into());
+        settings.friends.insert("carol".into(), "carol@example.com".into());
+        settings
+    }
+
+    fn message(from: &str, from_name: Option<&str>, to: &[&str], group: Option<&str>) -> ChatMessage {
+        ChatMessage {
+            from: from.into(),
+            from_name: from_name.map(str::to_owned),
+            to: to.iter().map(|address| address.to_string()).collect(),
+            group: group.map(str::to_owned),
+            body: "hello".into(),
+            message_id: None,
+            in_reply_to: None,
+            date: Some("2026-12-17T10:00:00Z".into()),
+        }
+    }
+
+    #[test]
+    fn clean_removes_terminal_escapes() {
+        assert_eq!(clean("hi\u{1b}[2Jthere\u{7}"), "hi[2Jthere");
+        assert_eq!(clean("line one\nline\ttwo"), "line one\nline\ttwo");
+    }
+
+    #[test]
+    fn sender_prefers_their_own_nickname() {
+        let mail = message("bob@example.com", Some("Bobby"), &["alice+hermes@example.com"], None);
+        assert_eq!(sender_label(&mail, &settings()), "Bobby");
+    }
+
+    #[test]
+    fn sender_falls_back_to_friend_nickname_then_address() {
+        let known = message("bob@example.com", None, &["alice+hermes@example.com"], None);
+        assert_eq!(sender_label(&known, &settings()), "bob");
+        let stranger = message("dave@example.com", Some("  "), &["alice+hermes@example.com"], None);
+        assert_eq!(sender_label(&stranger, &settings()), "dave@example.com");
+    }
+
+    #[test]
+    fn sender_nickname_is_cleaned() {
+        let mail = message("bob@example.com", Some("Bo\u{1b}[31mb"), &["alice+hermes@example.com"], None);
+        assert_eq!(sender_label(&mail, &settings()), "Bo[31mb");
+    }
+
+    #[test]
+    fn one_to_one_message_has_no_group_label() {
+        let mail = message("bob@example.com", None, &["alice+hermes@example.com"], None);
+        assert_eq!(group_label(&mail, &settings(), "alice@example.com"), None);
+    }
+
+    #[test]
+    fn named_group_is_shown_by_name() {
+        let mail = message("bob@example.com", None, &["alice+hermes@example.com", "carol+hermes@example.com"], Some("team"));
+        assert_eq!(group_label(&mail, &settings(), "alice@example.com").as_deref(), Some("group team"));
+    }
+
+    #[test]
+    fn unnamed_group_lists_other_recipients() {
+        let mail = message(
+            "bob@example.com",
+            None,
+            &["alice+hermes@example.com", "carol+hermes@example.com", "dave+hermes@example.com"],
+            None,
+        );
+        assert_eq!(
+            group_label(&mail, &settings(), "alice@example.com").as_deref(),
+            Some("group with you, carol, dave@example.com")
+        );
+    }
+
+    #[test]
+    fn friends_listing_shows_name_friends_and_groups() {
+        let mut settings = settings();
+        settings.account = Some("alice@example.com".into());
+        settings.name = Some("Alice".into());
+        settings.groups.insert("team".into(), vec!["bob".into(), "carol".into()]);
+        assert_eq!(
+            friends_listing(&settings),
+            vec![
+                "You: Alice <alice@example.com>".to_owned(),
+                "Friends:".to_owned(),
+                "  bob    bob@example.com".to_owned(),
+                "  carol  carol@example.com".to_owned(),
+                "Groups:".to_owned(),
+                "  team   bob, carol".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_friends_listing_explains_how_to_add() {
+        let lines = friends_listing(&Settings::default());
+        assert_eq!(lines, vec!["No friends saved yet; add one with `hermes add <nickname> <address>`.".to_owned()]);
+    }
+
+    #[test]
+    fn inbox_lines_show_sender_group_and_text() {
+        let direct = message("bob@example.com", Some("Bobby"), &["alice+hermes@example.com"], None);
+        assert_eq!(inbox_line(&direct, &settings(), "alice@example.com"), "[2026-12-17T10:00:00Z] Bobby: hello");
+        let group = message("bob@example.com", None, &["alice+hermes@example.com", "carol+hermes@example.com"], Some("team"));
+        assert_eq!(
+            inbox_line(&group, &settings(), "alice@example.com"),
+            "[2026-12-17T10:00:00Z] bob (group team): hello"
+        );
+    }
+}

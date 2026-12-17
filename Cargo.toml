@@ -2,7 +2,7 @@
 name = "hermes"
 version = "0.1.0"
 edition = "2024"
-description = "One-to-one terminal chat carried over ordinary email."
+description = "Terminal chat carried over ordinary email."
 publish = false
 
 # Versions are pinned exactly so a rebuild resolves the same dependency tree.
@@ -16,8 +16,10 @@ lettre = { version = "=0.11.26", default-features = false, features = ["smtp-tra
 mail-builder = "=2.0.2"
 mail-parser = "=1.0.6"
 rpassword = "=7.5.5"
+serde = { version = "=1.0.230", features = ["derive"] }
 tokio = { version = "=1.54.2", default-features = false, features = ["rt", "macros", "net", "io-util", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+toml = "=1.2.3"
 webpki-roots = "=1.0.12"
 
 [profile.release]

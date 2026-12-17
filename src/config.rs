@@ -1,16 +1,18 @@
-//! Fixed connection settings, address helpers and the saved default account.
+//! Fixed connection settings, address helpers and the user's settings file.
 //!
 //! Hermes currently supports Gmail only. Both Gmail servers use implicit TLS
 //! from the first byte, as documented in Google's IMAP/SMTP setup guide.
 //!
-//! The only setting stored on disk is the default account address, in
-//! `hermes/config.toml` under the user's configuration folder. The app
-//! password is never written there; it lives in the OS keyring.
+//! User settings live in `hermes/config.toml` under the user's configuration
+//! folder: the default account, the user's own nickname, friends and groups.
+//! The app password is never written there; it lives in the OS keyring.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 /// Gmail IMAP server (implicit TLS).
 pub const IMAP_HOST: &str = "imap.gmail.com";
@@ -31,6 +33,62 @@ pub const KEYRING_SERVICE: &str = "hermes";
 
 /// Plus-address tag that routes chat mail to the Hermes label.
 pub const PLUS_TAG: &str = "hermes";
+
+/// Name of the settings file inside the Hermes configuration folder.
+const CONFIG_FILE: &str = "config.toml";
+
+/// First line written to the settings file.
+const CONFIG_HEADER: &str =
+    "# Hermes settings. The app password is kept in the system keyring, not in this file.\n";
+
+/// Everything Hermes stores in `config.toml`.
+///
+/// Friend and group names are stored in lower case; see [`crate::contacts`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// Default account used when `--account` and `HERMES_ACCOUNT` are not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The user's own nickname, sent as the display name in the From header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Friend nickname to address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub friends: BTreeMap<String, String>,
+    /// Group name to the friend nicknames it contains.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, Vec<String>>,
+}
+
+impl Settings {
+    /// Parses settings from TOML text.
+    pub fn parse(contents: &str) -> Result<Settings> {
+        Ok(toml::from_str(contents)?)
+    }
+
+    /// Serialises the settings as TOML, starting with an explanatory comment.
+    pub fn to_toml(&self) -> Result<String> {
+        Ok(format!("{CONFIG_HEADER}{}", toml::to_string(self)?))
+    }
+
+    /// Reads settings from `path`; a missing file yields empty settings.
+    pub fn load(path: &Path) -> Result<Settings> {
+        match fs::read_to_string(path) {
+            Ok(contents) => Settings::parse(&contents)
+                .with_context(|| format!("{} is not a valid Hermes settings file", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+        }
+    }
+
+    /// Writes the settings to `path`, creating its folder if needed.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+        }
+        fs::write(path, self.to_toml()?).with_context(|| format!("could not write {}", path.display()))
+    }
+}
 
 /// Checks that `address` looks like a single mailbox address.
 ///
@@ -69,8 +127,19 @@ pub fn plus_address(address: &str) -> Result<String> {
     Ok(format!("{local}+{PLUS_TAG}@{domain}"))
 }
 
-/// Name of the settings file inside the Hermes configuration folder.
-const CONFIG_FILE: &str = "config.toml";
+/// Returns `address` with any `+tag` removed from its local part, in lower case.
+///
+/// Used to recognise the same mailbox whether or not a plus tag was used.
+pub fn base_address(address: &str) -> String {
+    let address = address.trim().to_lowercase();
+    match address.split_once('@') {
+        Some((local, domain)) => {
+            let local = local.split_once('+').map_or(local, |(base, _)| base);
+            format!("{local}@{domain}")
+        }
+        None => address,
+    }
+}
 
 /// Returns the path of the settings file, if the user's configuration folder is known.
 ///
@@ -85,58 +154,6 @@ pub fn config_path() -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
     };
     base.map(|dir| dir.join("hermes").join(CONFIG_FILE))
-}
-
-/// Reads the saved default account from `path`; a missing file means none is saved.
-pub fn read_saved_account(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(contents) => Ok(parse_account(&contents)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
-    }
-}
-
-/// Saves `account` as the default account in `path`, creating its folder if needed.
-pub fn write_saved_account(path: &Path, account: &str) -> Result<()> {
-    validate_address(account)?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
-    }
-    let contents = format!(
-        "# Hermes settings. The app password is kept in the system keyring, not in this file.\naccount = \"{account}\"\n"
-    );
-    fs::write(path, contents).with_context(|| format!("could not write {}", path.display()))
-}
-
-/// Clears the saved default account if it is `address`, compared without regard to case.
-///
-/// The settings file holds only the default account, so clearing it deletes
-/// the file. Returns `true` if the default was cleared and `false` if no
-/// default is saved or it is a different address.
-pub fn clear_saved_account_if(path: &Path, address: &str) -> Result<bool> {
-    match read_saved_account(path)? {
-        Some(saved) if saved.eq_ignore_ascii_case(address.trim()) => {
-            fs::remove_file(path).with_context(|| format!("could not remove {}", path.display()))?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
-}
-
-/// Extracts the `account = "..."` value from the settings file contents.
-fn parse_account(contents: &str) -> Option<String> {
-    contents.lines().find_map(|line| {
-        let line = line.trim();
-        if line.starts_with('#') {
-            return None;
-        }
-        let (key, value) = line.split_once('=')?;
-        if key.trim() != "account" {
-            return None;
-        }
-        let value = value.trim().trim_matches('"').trim();
-        (!value.is_empty()).then(|| value.to_owned())
-    })
 }
 
 #[cfg(test)]
@@ -154,73 +171,60 @@ mod tests {
         dir
     }
 
+    fn sample_settings() -> Settings {
+        let mut settings = Settings {
+            account: Some("alice@example.com".into()),
+            name: Some("Alice".into()),
+            ..Settings::default()
+        };
+        settings.friends.insert("bob".into(), "bob@example.com".into());
+        settings.friends.insert("carol".into(), "carol@example.com".into());
+        settings.groups.insert("team".into(), vec!["bob".into(), "carol".into()]);
+        settings
+    }
+
     #[test]
-    fn saved_account_round_trip() {
+    fn settings_round_trip_through_file() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("hermes").join(CONFIG_FILE);
-        write_saved_account(&path, "alice@example.com").unwrap();
-        assert_eq!(read_saved_account(&path).unwrap().as_deref(), Some("alice@example.com"));
+        sample_settings().save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), sample_settings());
         let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.starts_with("# Hermes settings."));
         assert!(!contents.to_lowercase().contains("password ="), "config must not hold a password");
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn missing_config_means_no_saved_account() {
+    fn reads_settings_written_by_earlier_versions() {
+        let old = "# Hermes settings. The app password is kept in the system keyring, not in this file.\naccount = \"alice@example.com\"\n";
+        let settings = Settings::parse(old).unwrap();
+        assert_eq!(settings.account.as_deref(), Some("alice@example.com"));
+        assert_eq!(settings.name, None);
+        assert!(settings.friends.is_empty() && settings.groups.is_empty());
+    }
+
+    #[test]
+    fn missing_file_gives_empty_settings() {
         let dir = temp_dir("missing");
-        assert_eq!(read_saved_account(&dir.join(CONFIG_FILE)).unwrap(), None);
+        assert_eq!(Settings::load(&dir.join(CONFIG_FILE)).unwrap(), Settings::default());
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn invalid_account_is_not_saved() {
-        let dir = temp_dir("invalid");
-        let path = dir.join(CONFIG_FILE);
-        assert!(write_saved_account(&path, "bob").is_err());
-        assert!(!path.exists());
-        fs::remove_dir_all(dir).unwrap();
+    fn malformed_file_is_reported() {
+        assert!(Settings::parse("account = [unclosed").is_err());
     }
 
     #[test]
-    fn parses_account_line() {
-        assert_eq!(parse_account("account = \"alice@example.com\"\n").as_deref(), Some("alice@example.com"));
-        assert_eq!(parse_account("# note\n  account=alice@example.com  \n").as_deref(), Some("alice@example.com"));
-        assert_eq!(parse_account("# account = \"x@example.com\"\n"), None);
-        assert_eq!(parse_account("other = 1\n"), None);
-        assert_eq!(parse_account("account = \"\"\n"), None);
+    fn empty_settings_serialise_to_header_only() {
+        assert_eq!(Settings::default().to_toml().unwrap(), CONFIG_HEADER);
     }
 
     #[test]
-    fn clearing_matching_default_removes_it() {
-        let dir = temp_dir("clear-match");
-        let path = dir.join(CONFIG_FILE);
-        write_saved_account(&path, "alice@example.com").unwrap();
-        assert!(clear_saved_account_if(&path, "Alice@Example.com").unwrap());
-        assert_eq!(read_saved_account(&path).unwrap(), None);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn clearing_other_address_keeps_default() {
-        let dir = temp_dir("clear-other");
-        let path = dir.join(CONFIG_FILE);
-        write_saved_account(&path, "alice@example.com").unwrap();
-        assert!(!clear_saved_account_if(&path, "bob@example.com").unwrap());
-        assert_eq!(read_saved_account(&path).unwrap().as_deref(), Some("alice@example.com"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn clearing_without_config_does_nothing() {
-        let dir = temp_dir("clear-missing");
-        assert!(!clear_saved_account_if(&dir.join(CONFIG_FILE), "alice@example.com").unwrap());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn bare_name_asks_for_full_address() {
-        let error = validate_address("bob").unwrap_err().to_string();
-        assert!(error.contains("full address"), "unexpected error: {error}");
+    fn base_address_drops_plus_tag_and_case() {
+        assert_eq!(base_address("Bob+Hermes@Example.com"), "bob@example.com");
+        assert_eq!(base_address("bob@example.com"), "bob@example.com");
     }
 
     #[test]
@@ -243,6 +247,12 @@ mod tests {
         ] {
             assert!(validate_address(bad).is_err(), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn bare_name_asks_for_full_address() {
+        let error = validate_address("bob").unwrap_err().to_string();
+        assert!(error.contains("full address"), "unexpected error: {error}");
     }
 
     #[test]

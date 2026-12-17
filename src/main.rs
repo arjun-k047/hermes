@@ -1,23 +1,32 @@
-//! Hermes: one-to-one terminal chat carried over ordinary email.
+//! Hermes: terminal chat carried over ordinary email.
 //!
-//! The command-line interface provides four commands:
-//! - `hermes setup <address>` stores the Gmail app password in the OS keyring
-//!   and remembers the address as the default account,
-//! - `hermes send <to> <message...>` (alias `s`) sends one chat message over SMTP,
+//! Commands:
+//! - `hermes setup <address> [--name <nickname>]` stores the Gmail app
+//!   password in the OS keyring and remembers the address and the user's
+//!   nickname,
+//! - `hermes send <recipients> <message...>` (alias `s`) sends one chat
+//!   message over SMTP to friends, groups or addresses,
 //! - `hermes inbox` (alias `i`) lists recent chat messages over IMAP,
-//! - `hermes remove <address>` (alias `rm`) deletes an address's saved app
-//!   password and, if it is the default account, clears that default.
+//! - `hermes add`, `hermes friends` and `hermes group` manage friends and groups,
+//! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
+//!   or an address's saved app password and default-account setting.
 
 mod cli;
 mod config;
+mod contacts;
 mod message;
 mod secrets;
 mod transport;
+mod view;
 
-use anyhow::{Context, Result};
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::cli::{Cli, Command};
+use crate::config::Settings;
 use crate::message::OutgoingMessage;
 use crate::transport::{GmailTransport, Transport};
 
@@ -31,43 +40,99 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     let config_path = config::config_path();
-    // `remove` names its address explicitly, so it must work even when no
-    // default account is saved; it is handled before account resolution.
-    if let Command::Remove { address } = &cli.command {
-        return remove(address, config_path.as_deref());
-    }
-    let saved = match &config_path {
-        Some(path) => config::read_saved_account(path)?,
-        None => None,
+    let mut settings = match &config_path {
+        Some(path) => Settings::load(path)?,
+        None => Settings::default(),
     };
-    let account = cli.resolve_account(saved)?;
+    let path = config_path.as_deref();
+
+    // Commands that manage saved data name everything they need, so they run
+    // without a default account.
     match &cli.command {
-        Command::Setup { .. } => setup(&account, config_path.as_deref()),
-        Command::Send { to, message } => {
-            runtime()?.block_on(send(&account, to, &Command::message_text(message)))
+        Command::Remove { target } => return remove(target, &mut settings, path),
+        Command::Add { nickname, address } => return add(nickname, address, &mut settings, path),
+        Command::Group { name, members } => return group(name, members, &mut settings, path),
+        Command::Friends => {
+            view::friends_listing(&settings).iter().for_each(|line| println!("{line}"));
+            return Ok(());
         }
-        Command::Inbox { limit } => runtime()?.block_on(inbox(&account, *limit)),
-        Command::Remove { .. } => unreachable!("handled above"),
+        _ => {}
+    }
+
+    let account = cli.resolve_account(settings.account.clone())?;
+    match &cli.command {
+        Command::Setup { name, .. } => setup(&account, name.as_deref(), &mut settings, path),
+        Command::Send { to, message } => {
+            runtime()?.block_on(send(&account, &settings, to, &Command::message_text(message)))
+        }
+        Command::Inbox { limit } => runtime()?.block_on(inbox(&account, &settings, *limit)),
+        Command::Remove { .. } | Command::Add { .. } | Command::Group { .. } | Command::Friends => {
+            unreachable!("handled above")
+        }
     }
 }
 
-/// Deletes the saved app password for `address` and clears it as the default
-/// account if it is the default, then reports what was removed.
-fn remove(address: &str, config_path: Option<&std::path::Path>) -> Result<()> {
-    let address = address.trim();
-    config::validate_address(address)?;
-    let removed_password = secrets::remove(&secrets::entry_for(address)?)?;
-    let cleared_default = match config_path {
-        Some(path) => config::clear_saved_account_if(path, address)?,
-        None => false,
+/// Writes `settings` to the settings file, or explains why it cannot.
+fn save(settings: &Settings, path: Option<&Path>) -> Result<()> {
+    let Some(path) = path else {
+        bail!("no user configuration folder found, so nothing can be saved");
     };
-    for line in removal_summary(address, removed_password, cleared_default) {
-        println!("{line}");
-    }
+    settings.save(path)
+}
+
+/// Saves a friend and reports whether it was added or updated.
+fn add(nickname: &str, address: &str, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+    let updated = contacts::add_friend(settings, nickname, address)?;
+    save(settings, path)?;
+    let nickname = contacts::validate_nickname(nickname)?;
+    let verb = if updated { "Updated" } else { "Added" };
+    println!("{verb} friend {nickname} ({}).", address.trim());
     Ok(())
 }
 
-/// Builds the lines `hermes remove` prints. Never includes the password itself.
+/// Saves a named group and reports its members.
+fn group(name: &str, members: &str, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+    let updated = contacts::set_group(settings, name, members)?;
+    save(settings, path)?;
+    let name = contacts::validate_nickname(name)?;
+    let verb = if updated { "Updated" } else { "Saved" };
+    println!("{verb} group {name}: {}.", settings.groups[&name].join(", "));
+    Ok(())
+}
+
+/// Removes a friend or group by name, or an account's saved app password and
+/// default-account setting by address, then reports what was removed.
+fn remove(target: &str, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+    let target = target.trim();
+    let lines = if target.contains('@') {
+        config::validate_address(target)?;
+        let removed_password = secrets::remove(&secrets::entry_for(target)?)?;
+        let cleared_default = settings
+            .account
+            .as_deref()
+            .is_some_and(|saved| saved.eq_ignore_ascii_case(target));
+        if cleared_default {
+            settings.account = None;
+            save(settings, path)?;
+        }
+        removal_summary(target, removed_password, cleared_default)
+    } else {
+        let name = contacts::validate_nickname(target)?;
+        if let Some(address) = contacts::remove_friend(settings, &name) {
+            save(settings, path)?;
+            vec![format!("Removed friend {name} ({address}).")]
+        } else if contacts::remove_group(settings, &name) {
+            save(settings, path)?;
+            vec![format!("Removed group {name}.")]
+        } else {
+            vec![format!("Nothing was saved for {name}; no changes made.")]
+        }
+    };
+    lines.iter().for_each(|line| println!("{line}"));
+    Ok(())
+}
+
+/// Builds the lines `hermes remove <address>` prints. Never includes the password itself.
 fn removal_summary(address: &str, removed_password: bool, cleared_default: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if removed_password {
@@ -92,52 +157,89 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("could not start the async runtime")
 }
 
-/// Prompts for the app password without echoing it, saves it in the keyring
-/// and remembers `account` as the default account.
-fn setup(account: &str, config_path: Option<&std::path::Path>) -> Result<()> {
+/// Asks for the user's nickname until a valid one or an empty line is entered.
+///
+/// An empty line keeps the current nickname (or none). End of input is
+/// treated like an empty line.
+fn prompt_nickname(current: Option<&str>) -> Result<Option<String>> {
+    let stdin = std::io::stdin();
+    loop {
+        match current {
+            Some(current) => print!("Nickname shown to the people you chat with [Enter keeps {current}]: "),
+            None => print!("Nickname shown to the people you chat with [Enter to skip]: "),
+        }
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 || line.trim().is_empty() {
+            return Ok(None);
+        }
+        match contacts::validate_display_name(&line) {
+            Ok(name) => return Ok(Some(name)),
+            Err(error) => println!("{error}"),
+        }
+    }
+}
+
+/// Saves the app password in the keyring and remembers `account` and the
+/// user's nickname in the settings file.
+fn setup(account: &str, name: Option<&str>, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
     println!("Account: {account}");
+    let name = match name {
+        Some(name) => Some(contacts::validate_display_name(name)?),
+        None => prompt_nickname(settings.name.as_deref())?,
+    };
     println!("Create an app password named \"Hermes\" in your Google Account (2-Step Verification must be on).");
     let password = rpassword::prompt_password("App password: ").context("could not read the password")?;
     let entry = secrets::entry_for(account)?;
     secrets::store(&entry, &password)?;
     println!("Saved in the system keyring. The login is checked the first time you run `hermes send` or `hermes inbox`.");
-    match config_path {
+
+    settings.account = Some(account.to_owned());
+    if name.is_some() {
+        settings.name = name;
+    }
+    match path {
         Some(path) => {
-            config::write_saved_account(path, account)?;
-            println!("Default account saved in {}; `hermes s` and `hermes i` now work without --account.", path.display());
+            settings.save(path)?;
+            let shown = settings.name.as_deref().unwrap_or("(no nickname)");
+            println!("Saved {account} as your default account and {shown} as your nickname in {}.", path.display());
         }
         None => println!("No user configuration folder found; pass --account with each command."),
     }
     Ok(())
 }
 
-/// Sends `body` from `account` to the `+hermes` form of `to`.
-async fn send(account: &str, to: &str, body: &str) -> Result<()> {
-    let recipient = config::plus_address(to)?;
+/// Sends `body` from `account` to the recipients named in `to`.
+async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Result<()> {
+    let recipients = contacts::resolve_recipients(settings, to)?;
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
     let outgoing = OutgoingMessage {
         from: account.to_owned(),
-        to: recipient.clone(),
+        from_name: settings.name.clone(),
+        to: recipients.addresses.clone(),
+        group: recipients.group.clone(),
         body: body.to_owned(),
         message_id: message::new_message_id(account),
         in_reply_to: None,
         date: unix_now(),
     };
     GmailTransport::new(account, password).send(&outgoing).await?;
-    println!("Sent to {recipient}.");
+    match &recipients.group {
+        Some(group) => println!("Sent to group {group} ({}).", recipients.addresses.join(", ")),
+        None => println!("Sent to {}.", recipients.addresses.join(", ")),
+    }
     Ok(())
 }
 
 /// Prints up to `limit` of the most recent chat messages for `account`, oldest first.
-async fn inbox(account: &str, limit: usize) -> Result<()> {
+async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
     let messages = GmailTransport::new(account, password).recent(limit).await?;
     if messages.is_empty() {
         println!("No Hermes messages yet.");
     }
-    for message in messages {
-        let date = message.date.as_deref().unwrap_or("unknown date");
-        println!("[{date}] {}: {}", message.from, message.body);
+    for message in &messages {
+        println!("{}", view::inbox_line(message, settings, account));
     }
     Ok(())
 }

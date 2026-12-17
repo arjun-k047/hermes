@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config;
 
-/// One-to-one terminal chat carried over ordinary email.
+/// Terminal chat carried over ordinary email.
 #[derive(Debug, Parser)]
 #[command(name = "hermes", version, about)]
 pub struct Cli {
@@ -20,19 +20,23 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
-    /// Save your app password in the system keyring and remember your address.
+    /// Save your app password in the system keyring and remember your address and nickname.
     Setup {
         /// Your Gmail address, for example you@example.com.
         #[arg(value_name = "ADDRESS")]
         address: Option<String>,
+        /// Nickname shown to the people you chat with. Asked for if not given.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Send one chat message; the rest of the line is the message.
     #[command(visible_alias = "s")]
     Send {
-        /// Recipient's full address, for example friend@example.com. A plain
-        /// address is sent to its +hermes form.
+        /// Recipients: friend nicknames, group names or full addresses,
+        /// separated by commas (for example bob,carol). Addresses are sent to
+        /// their +hermes form.
         to: String,
-        /// Message text. No quotes needed; everything after the address is sent.
+        /// Message text. No quotes needed; everything after the recipients is sent.
         #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         message: Vec<String>,
     },
@@ -43,12 +47,29 @@ pub enum Command {
         #[arg(long, short = 'n', default_value_t = 20)]
         limit: usize,
     },
-    /// Remove an address's saved app password, and its default-account setting if it is the default.
+    /// Save a friend under a nickname, or change the address of an existing one.
+    Add {
+        /// Short name to use instead of the address, for example bob.
+        nickname: String,
+        /// The friend's full address.
+        address: String,
+    },
+    /// List your saved friends and groups.
+    Friends,
+    /// Create or replace a named group of friends.
+    Group {
+        /// Group name, for example team.
+        name: String,
+        /// Friend nicknames separated by commas, for example bob,carol.
+        members: String,
+    },
+    /// Remove a friend or group by name, or an address's saved app password
+    /// and its default-account setting.
     #[command(visible_alias = "rm")]
     Remove {
-        /// Address whose saved app password should be removed.
-        #[arg(value_name = "ADDRESS")]
-        address: String,
+        /// Friend nickname, group name or account address.
+        #[arg(value_name = "NAME_OR_ADDRESS")]
+        target: String,
     },
 }
 
@@ -66,7 +87,7 @@ impl Cli {
     /// `HERMES_ACCOUNT`, then the default saved by `hermes setup`.
     pub fn resolve_account(&self, saved: Option<String>) -> Result<String> {
         let positional = match &self.command {
-            Command::Setup { address } => address.clone(),
+            Command::Setup { address, .. } => address.clone(),
             _ => None,
         };
         let Some(account) = positional.or_else(|| self.account.clone()).or(saved) else {
@@ -100,6 +121,12 @@ mod tests {
     }
 
     #[test]
+    fn send_accepts_comma_separated_recipients() {
+        let cli = parse(&["hermes", "s", "bob,carol", "hello"]);
+        assert_eq!(cli.command, Command::Send { to: "bob,carol".into(), message: words("hello") });
+    }
+
+    #[test]
     fn quoted_message_still_works() {
         let cli = parse(&["hermes", "send", "bob@example.com", "hi there"]);
         let Command::Send { message, .. } = &cli.command else { panic!("expected send") };
@@ -121,10 +148,30 @@ mod tests {
     }
 
     #[test]
-    fn setup_takes_address_as_argument() {
+    fn setup_takes_address_and_optional_name() {
         let cli = parse(&["hermes", "setup", "alice@example.com"]);
-        assert_eq!(cli.command, Command::Setup { address: Some("alice@example.com".into()) });
+        assert_eq!(cli.command, Command::Setup { address: Some("alice@example.com".into()), name: None });
         assert_eq!(cli.resolve_account(None).unwrap(), "alice@example.com");
+        let named = parse(&["hermes", "setup", "alice@example.com", "--name", "Alice Liddell"]);
+        assert_eq!(
+            named.command,
+            Command::Setup { address: Some("alice@example.com".into()), name: Some("Alice Liddell".into()) }
+        );
+    }
+
+    #[test]
+    fn parses_friend_and_group_commands() {
+        assert_eq!(
+            parse(&["hermes", "add", "bob", "bob@example.com"]).command,
+            Command::Add { nickname: "bob".into(), address: "bob@example.com".into() }
+        );
+        assert_eq!(parse(&["hermes", "friends"]).command, Command::Friends);
+        assert_eq!(
+            parse(&["hermes", "group", "team", "bob,carol"]).command,
+            Command::Group { name: "team".into(), members: "bob,carol".into() }
+        );
+        assert!(Cli::try_parse_from(["hermes", "add", "bob"]).is_err());
+        assert!(Cli::try_parse_from(["hermes", "group", "team"]).is_err());
     }
 
     #[test]
@@ -154,9 +201,10 @@ mod tests {
 
     #[test]
     fn parses_remove_and_its_alias() {
-        let expected = Command::Remove { address: "alice@example.com".into() };
+        let expected = Command::Remove { target: "alice@example.com".into() };
         assert_eq!(parse(&["hermes", "remove", "alice@example.com"]).command, expected);
         assert_eq!(parse(&["hermes", "rm", "alice@example.com"]).command, expected);
+        assert_eq!(parse(&["hermes", "rm", "bob"]).command, Command::Remove { target: "bob".into() });
         assert!(Cli::try_parse_from(["hermes", "rm"]).is_err());
     }
 

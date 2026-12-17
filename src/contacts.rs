@@ -1,0 +1,284 @@
+//! Nicknames, friends, groups and recipient resolution.
+//!
+//! Friends map a short nickname to a mail address; groups map a name to a
+//! list of friend nicknames. Both live in [`Settings`] and share one
+//! namespace, so a name always refers to exactly one friend or one group.
+//! Names are matched without regard to case and stored in lower case.
+
+use anyhow::{Result, bail};
+
+use crate::config::{self, Settings};
+
+/// Longest accepted friend or group name.
+const MAX_NICKNAME_LEN: usize = 32;
+/// Longest accepted display name for the user's own nickname.
+const MAX_DISPLAY_NAME_LEN: usize = 40;
+
+/// Recipients of one outgoing message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipients {
+    /// Plus-tagged addresses, without duplicates, in the order given.
+    pub addresses: Vec<String>,
+    /// Group name, when the message was addressed to exactly one named group.
+    pub group: Option<String>,
+}
+
+/// Validates a friend or group name and returns it in lower case.
+///
+/// Names use ASCII letters, digits, `-`, `_` and `.`, so they can never be
+/// mistaken for an address or a comma-separated list.
+pub fn validate_nickname(nickname: &str) -> Result<String> {
+    let name = nickname.trim();
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if name.is_empty() || name.len() > MAX_NICKNAME_LEN || !name.chars().all(allowed) {
+        bail!(
+            "{name:?} is not a valid name; use up to {MAX_NICKNAME_LEN} letters, digits, '-', '_' or '.'"
+        );
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+/// Validates the user's own nickname, sent as the From display name.
+///
+/// Spaces and non-ASCII letters are allowed; control characters and the
+/// characters that delimit addresses are not.
+pub fn validate_display_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("the nickname is empty");
+    }
+    if name.chars().count() > MAX_DISPLAY_NAME_LEN {
+        bail!("the nickname is longer than {MAX_DISPLAY_NAME_LEN} characters");
+    }
+    if name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '\\')) {
+        bail!("the nickname may not contain control characters or < > \" \\");
+    }
+    Ok(name.to_owned())
+}
+
+/// Saves `address` under `nickname`; returns `true` if an existing friend was updated.
+pub fn add_friend(settings: &mut Settings, nickname: &str, address: &str) -> Result<bool> {
+    let nickname = validate_nickname(nickname)?;
+    let address = address.trim();
+    config::validate_address(address)?;
+    if settings.groups.contains_key(&nickname) {
+        bail!("{nickname} is already a group name; choose another nickname");
+    }
+    Ok(settings.friends.insert(nickname, address.to_owned()).is_some())
+}
+
+/// Removes the friend `nickname`, also from every group, and returns their address.
+///
+/// Groups left without members are deleted.
+pub fn remove_friend(settings: &mut Settings, nickname: &str) -> Option<String> {
+    let nickname = nickname.trim().to_ascii_lowercase();
+    let address = settings.friends.remove(&nickname)?;
+    for members in settings.groups.values_mut() {
+        members.retain(|member| *member != nickname);
+    }
+    settings.groups.retain(|_, members| !members.is_empty());
+    Some(address)
+}
+
+/// Saves the group `name` with the comma-separated friend nicknames in `members`.
+///
+/// Returns `true` if an existing group was replaced.
+pub fn set_group(settings: &mut Settings, name: &str, members: &str) -> Result<bool> {
+    let name = validate_nickname(name)?;
+    if settings.friends.contains_key(&name) {
+        bail!("{name} is already a friend's nickname; choose another group name");
+    }
+    let mut list: Vec<String> = Vec::new();
+    for member in members.split(',').map(str::trim).filter(|member| !member.is_empty()) {
+        let member = validate_nickname(member)?;
+        if !settings.friends.contains_key(&member) {
+            bail!("{member} is not a saved friend; add them first with `hermes add {member} <address>`");
+        }
+        if !list.contains(&member) {
+            list.push(member);
+        }
+    }
+    if list.is_empty() {
+        bail!("a group needs at least one friend, for example `hermes group {name} bob,carol`");
+    }
+    Ok(settings.groups.insert(name, list).is_some())
+}
+
+/// Removes the group `name`; returns `true` if it existed.
+pub fn remove_group(settings: &mut Settings, name: &str) -> bool {
+    settings.groups.remove(&name.trim().to_ascii_lowercase()).is_some()
+}
+
+/// Resolves a comma-separated recipient list of addresses, nicknames and group names.
+///
+/// Every address is converted to its `+hermes` form, and the same mailbox
+/// listed twice (with or without a plus tag, in any case) is kept once.
+pub fn resolve_recipients(settings: &Settings, spec: &str) -> Result<Recipients> {
+    let tokens: Vec<&str> = spec.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
+    if tokens.is_empty() {
+        bail!("no recipients given");
+    }
+
+    let mut addresses: Vec<String> = Vec::new();
+    let mut add = |address: &str| -> Result<()> {
+        let address = config::plus_address(address)?;
+        let base = config::base_address(&address);
+        if !addresses.iter().any(|known| config::base_address(known) == base) {
+            addresses.push(address);
+        }
+        Ok(())
+    };
+
+    let mut group = None;
+    for token in &tokens {
+        if token.contains('@') {
+            add(token)?;
+            continue;
+        }
+        let name = validate_nickname(token)?;
+        if let Some(address) = settings.friends.get(&name) {
+            add(address)?;
+        } else if let Some(members) = settings.groups.get(&name) {
+            for member in members {
+                let Some(address) = settings.friends.get(member) else {
+                    bail!("group {name} lists {member}, who is not a saved friend");
+                };
+                add(address)?;
+            }
+            if tokens.len() == 1 {
+                group = Some(name);
+            }
+        } else {
+            bail!("{name} is not a saved friend or group; add them with `hermes add {name} <address>`");
+        }
+    }
+    Ok(Recipients { addresses, group })
+}
+
+/// Returns the nickname of the friend whose address matches `address`, ignoring plus tags.
+pub fn nickname_for<'s>(settings: &'s Settings, address: &str) -> Option<&'s str> {
+    let target = config::base_address(address);
+    settings
+        .friends
+        .iter()
+        .find(|(_, known)| config::base_address(known) == target)
+        .map(|(nickname, _)| nickname.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings_with_friends() -> Settings {
+        let mut settings = Settings::default();
+        add_friend(&mut settings, "Bob", "bob@example.com").unwrap();
+        add_friend(&mut settings, "carol", "carol@example.com").unwrap();
+        settings
+    }
+
+    #[test]
+    fn nicknames_are_validated_and_lowercased() {
+        assert_eq!(validate_nickname(" Bob ").unwrap(), "bob");
+        assert_eq!(validate_nickname("team-a_1.x").unwrap(), "team-a_1.x");
+        for bad in ["", "bob@example.com", "bob,carol", "two words", "ünï", &"x".repeat(33)] {
+            assert!(validate_nickname(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn display_names_allow_spaces_and_unicode() {
+        assert_eq!(validate_display_name("  Arya Stark ").unwrap(), "Arya Stark");
+        assert_eq!(validate_display_name("ആര്യ").unwrap(), "ആര്യ");
+        for bad in ["", "   ", "Bob <x@y.z>", "a\"b", "line\nbreak", "esc\u{1b}[31m", &"x".repeat(41)] {
+            assert!(validate_display_name(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn adding_and_updating_friends() {
+        let mut settings = Settings::default();
+        assert!(!add_friend(&mut settings, "Bob", "bob@example.com").unwrap());
+        assert_eq!(settings.friends.get("bob").map(String::as_str), Some("bob@example.com"));
+        assert!(add_friend(&mut settings, "bob", "robert@example.com").unwrap());
+        assert_eq!(settings.friends.get("bob").map(String::as_str), Some("robert@example.com"));
+    }
+
+    #[test]
+    fn friend_needs_a_valid_address_and_a_free_name() {
+        let mut settings = settings_with_friends();
+        assert!(add_friend(&mut settings, "dave", "dave").is_err());
+        set_group(&mut settings, "team", "bob").unwrap();
+        assert!(add_friend(&mut settings, "team", "team@example.com").is_err());
+    }
+
+    #[test]
+    fn removing_a_friend_updates_groups() {
+        let mut settings = settings_with_friends();
+        set_group(&mut settings, "team", "bob,carol").unwrap();
+        set_group(&mut settings, "solo", "bob").unwrap();
+        assert_eq!(remove_friend(&mut settings, "BOB").as_deref(), Some("bob@example.com"));
+        assert_eq!(settings.groups.get("team"), Some(&vec!["carol".to_owned()]));
+        assert!(!settings.groups.contains_key("solo"), "empty group should be deleted");
+        assert_eq!(remove_friend(&mut settings, "bob"), None);
+    }
+
+    #[test]
+    fn groups_need_known_members_and_a_free_name() {
+        let mut settings = settings_with_friends();
+        assert!(!set_group(&mut settings, "Team", " bob , Carol ").unwrap());
+        assert_eq!(settings.groups.get("team"), Some(&vec!["bob".to_owned(), "carol".to_owned()]));
+        assert!(set_group(&mut settings, "team", "bob").unwrap());
+        assert!(set_group(&mut settings, "other", "bob,dave").is_err(), "unknown member");
+        assert!(set_group(&mut settings, "bob", "carol").is_err(), "name taken by a friend");
+        assert!(set_group(&mut settings, "empty", " , ").is_err(), "no members");
+        assert!(remove_group(&mut settings, "TEAM"));
+        assert!(!remove_group(&mut settings, "team"));
+    }
+
+    #[test]
+    fn resolves_addresses_nicknames_and_groups() {
+        let mut settings = settings_with_friends();
+        set_group(&mut settings, "team", "bob,carol").unwrap();
+
+        let plain = resolve_recipients(&settings, "dave@example.com").unwrap();
+        assert_eq!(plain, Recipients { addresses: vec!["dave+hermes@example.com".into()], group: None });
+
+        let friend = resolve_recipients(&settings, "Bob").unwrap();
+        assert_eq!(friend.addresses, vec!["bob+hermes@example.com".to_owned()]);
+
+        let group = resolve_recipients(&settings, "team").unwrap();
+        assert_eq!(group.addresses, vec!["bob+hermes@example.com".to_owned(), "carol+hermes@example.com".to_owned()]);
+        assert_eq!(group.group.as_deref(), Some("team"));
+    }
+
+    #[test]
+    fn comma_lists_are_merged_without_duplicates() {
+        let mut settings = settings_with_friends();
+        set_group(&mut settings, "team", "bob,carol").unwrap();
+        let mixed = resolve_recipients(&settings, "bob, team,dave@example.com,BOB@example.com").unwrap();
+        assert_eq!(
+            mixed.addresses,
+            vec![
+                "bob+hermes@example.com".to_owned(),
+                "carol+hermes@example.com".to_owned(),
+                "dave+hermes@example.com".to_owned(),
+            ]
+        );
+        assert_eq!(mixed.group, None, "a mixed list is not a named group");
+    }
+
+    #[test]
+    fn unknown_names_point_to_hermes_add() {
+        let error = resolve_recipients(&settings_with_friends(), "joel").unwrap_err().to_string();
+        assert!(error.contains("hermes add joel"), "unexpected error: {error}");
+        assert!(resolve_recipients(&Settings::default(), " , ").is_err());
+    }
+
+    #[test]
+    fn finds_nickname_for_plain_or_plus_address() {
+        let settings = settings_with_friends();
+        assert_eq!(nickname_for(&settings, "Bob@Example.com"), Some("bob"));
+        assert_eq!(nickname_for(&settings, "bob+hermes@example.com"), Some("bob"));
+        assert_eq!(nickname_for(&settings, "dave@example.com"), None);
+    }
+}
