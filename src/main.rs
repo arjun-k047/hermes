@@ -24,6 +24,7 @@ mod transport;
 mod view;
 mod watch;
 
+use std::cell::RefCell;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
@@ -71,7 +72,7 @@ fn run(cli: Cli) -> Result<()> {
             runtime()?.block_on(send(&account, &settings, to, &Command::message_text(message)))
         }
         Command::Inbox { limit } => runtime()?.block_on(inbox(&account, &settings, *limit)),
-        Command::Watch { quiet, all } => runtime()?.block_on(watch(&account, &settings, !*quiet, *all)),
+        Command::Watch { quiet, all } => runtime()?.block_on(watch(&account, &settings, path, !*quiet, *all)),
         Command::Remove { .. } | Command::Add { .. } | Command::Group { .. } | Command::Friends => {
             unreachable!("handled above")
         }
@@ -86,14 +87,25 @@ fn save(settings: &Settings, path: Option<&Path>) -> Result<()> {
     settings.save(path)
 }
 
-/// Saves a friend and reports whether it was added or updated.
+/// Saves a friend for `hermes add`.
 fn add(nickname: &str, address: &str, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
-    let updated = contacts::add_friend(settings, nickname, address)?;
-    save(settings, path)?;
+    println!("{}", save_friend(settings, nickname, address, path)?);
+    Ok(())
+}
+
+/// Adds or updates a friend, writes the settings file, and returns the line
+/// to show. Shared by `hermes add` and the watch window's `/add`.
+///
+/// The change is written to disk before `settings` is updated, so if saving
+/// fails the in-memory settings stay as they were.
+fn save_friend(settings: &mut Settings, nickname: &str, address: &str, path: Option<&Path>) -> Result<String> {
+    let mut updated_settings = settings.clone();
+    let updated = contacts::add_friend(&mut updated_settings, nickname, address)?;
+    save(&updated_settings, path)?;
+    *settings = updated_settings;
     let nickname = contacts::validate_nickname(nickname)?;
     let verb = if updated { "Updated" } else { "Added" };
-    println!("{verb} friend {nickname} ({}).", address.trim());
-    Ok(())
+    Ok(format!("{verb} friend {nickname} ({}).", address.trim()))
 }
 
 /// Saves a named group and reports its members.
@@ -262,12 +274,24 @@ async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
 /// `bell` rings the terminal bell after each message shown. When standard
 /// input is not a terminal, typed input is not read and the window only
 /// watches.
-async fn watch(account: &str, settings: &Settings, bell: bool, show_all: bool) -> Result<()> {
+///
+/// The watcher and the typed-line handler share one copy of the settings, so
+/// a friend added with `/add` counts for the incoming filter and as a send
+/// target straight away. Both run on this thread and never hold a borrow
+/// across an `.await`, so the `RefCell` borrows cannot overlap.
+async fn watch(
+    account: &str,
+    settings: &Settings,
+    path: Option<&Path>,
+    bell: bool,
+    show_all: bool,
+) -> Result<()> {
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
     let transport = GmailTransport::new(account, password);
     if !show_all && settings.friends.is_empty() {
-        println!("No friends saved yet, so no messages will be shown; add one with `hermes add`, or use --all.");
+        println!("No friends saved yet, so no messages will be shown; add one with /add, or use --all.");
     }
+    let settings = RefCell::new(settings.clone());
 
     // Reading the console blocks, so it runs on its own thread and hands each
     // line to the async side. When `main` returns, the process ends and this
@@ -298,8 +322,9 @@ async fn watch(account: &str, settings: &Settings, bell: bool, show_all: bool) -
             }
         }
         watch::WatchEvent::Message(message) => {
-            if watch::should_show(message, settings, show_all) {
-                println!("{}", watch::notification(&view::inbox_line(message, settings, account), bell));
+            let settings = settings.borrow();
+            if watch::should_show(message, &settings, show_all) {
+                println!("{}", watch::notification(&view::inbox_line(message, &settings, account), bell));
             }
         }
         watch::WatchEvent::Disconnected { error, retry_in } => {
@@ -313,7 +338,7 @@ async fn watch(account: &str, settings: &Settings, bell: bool, show_all: bool) -
     // chat) ends the command.
     tokio::select! {
         watched = transport.watch(&mut on_event) => watched?,
-        chatted = chat_input(&transport, account, settings, &mut lines_rx), if interactive => chatted,
+        chatted = chat_input(&transport, account, &settings, path, &mut lines_rx), if interactive => chatted,
     }
     println!("Stopped watching.");
     Ok(())
@@ -321,12 +346,13 @@ async fn watch(account: &str, settings: &Settings, bell: bool, show_all: bool) -
 
 /// Handles lines typed into the watch window until `/quit` or end of input.
 ///
-/// Problems with a single line, such as an unknown nickname or a failed send,
-/// are printed and do not stop the window.
+/// Problems with a single line, such as an unknown nickname, an invalid
+/// friend or a failed send, are printed and do not stop the window.
 async fn chat_input(
     transport: &GmailTransport,
     account: &str,
-    settings: &Settings,
+    settings: &RefCell<Settings>,
+    path: Option<&Path>,
     lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
     let mut target: Option<String> = None;
@@ -339,29 +365,44 @@ async fn chat_input(
                 target = None;
                 println!("No default recipient; start each line with a nickname, group or address.");
             }
-            chat::Input::SetTarget(spec) => match contacts::resolve_recipients(settings, &spec) {
+            chat::Input::SetTarget(spec) => match contacts::resolve_recipients(&settings.borrow(), &spec) {
                 Ok(_) => {
                     println!("Lines now go to {spec}; /to alone clears it, @<nickname> sends elsewhere once.");
                     target = Some(spec);
                 }
                 Err(error) => eprintln!("error: {error:#}"),
             },
-            chat::Input::Send { to, body } => {
-                let sent = async {
-                    let recipients = contacts::resolve_recipients(settings, &to)?;
-                    let outgoing = outgoing_message(account, settings, &recipients, &body);
-                    transport.send(&outgoing).await?;
-                    let date = mail_parser::DateTime::from_timestamp(outgoing.date).to_rfc3339();
-                    Ok::<_, anyhow::Error>(view::sent_line(
-                        settings,
-                        &recipients.addresses,
-                        recipients.group.as_deref(),
-                        &body,
-                        &date,
-                    ))
-                };
-                match sent.await {
+            chat::Input::AddFriend { nickname, address } => {
+                match save_friend(&mut settings.borrow_mut(), &nickname, &address, path) {
                     Ok(line) => println!("{line}"),
+                    Err(error) => eprintln!("error: {error:#}"),
+                }
+            }
+            chat::Input::ListFriends => {
+                view::friends_listing(&settings.borrow()).iter().for_each(|line| println!("{line}"));
+            }
+            chat::Input::Send { to, body } => {
+                // Resolve and build under a short borrow; the send itself awaits
+                // without holding it, so the watcher can read the settings meanwhile.
+                let prepared = {
+                    let settings = settings.borrow();
+                    contacts::resolve_recipients(&settings, &to)
+                        .map(|recipients| (outgoing_message(account, &settings, &recipients, &body), recipients))
+                };
+                let (outgoing, recipients) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        eprintln!("error: {error:#}");
+                        continue;
+                    }
+                };
+                match transport.send(&outgoing).await {
+                    Ok(()) => {
+                        let date = mail_parser::DateTime::from_timestamp(outgoing.date).to_rfc3339();
+                        let settings = settings.borrow();
+                        let group = recipients.group.as_deref();
+                        println!("{}", view::sent_line(&settings, &recipients.addresses, group, &body, &date));
+                    }
                     Err(error) => eprintln!("error: {error:#}"),
                 }
             }
@@ -380,7 +421,73 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::removal_summary;
+    use super::{removal_summary, save_friend};
+    use crate::config::Settings;
+    use crate::message::ChatMessage;
+    use crate::{contacts, watch};
+
+    /// Returns a settings-file path inside a fresh temporary folder.
+    fn temp_config(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("hermes-test-main-{name}-{}-{nanos}", std::process::id()))
+            .join("config.toml")
+    }
+
+    fn message_from(address: &str) -> ChatMessage {
+        ChatMessage {
+            from: address.into(),
+            from_name: None,
+            to: vec!["alice+hermes@example.com".into()],
+            group: None,
+            body: "hi".into(),
+            message_id: None,
+            in_reply_to: None,
+            date: None,
+        }
+    }
+
+    #[test]
+    fn added_friend_counts_at_once_and_is_saved() {
+        let path = temp_config("add");
+        let mut settings = Settings::default();
+        assert!(!watch::should_show(&message_from("joel@example.com"), &settings, false));
+
+        let line = save_friend(&mut settings, "Joel", "joel@example.com", Some(&path)).unwrap();
+        assert_eq!(line, "Added friend joel (joel@example.com).");
+        assert!(watch::should_show(&message_from("joel@example.com"), &settings, false), "incoming filter");
+        assert_eq!(
+            contacts::resolve_recipients(&settings, "joel").unwrap().addresses,
+            vec!["joel+hermes@example.com".to_owned()],
+            "send target"
+        );
+        assert_eq!(Settings::load(&path).unwrap(), settings, "written to the settings file");
+
+        let line = save_friend(&mut settings, "joel", "joel.k@example.com", Some(&path)).unwrap();
+        assert_eq!(line, "Updated friend joel (joel.k@example.com).");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn invalid_friend_changes_nothing() {
+        let path = temp_config("invalid");
+        let mut settings = Settings::default();
+        assert!(save_friend(&mut settings, "joel", "not-an-address", Some(&path)).is_err());
+        assert!(save_friend(&mut settings, "two words", "joel@example.com", Some(&path)).is_err());
+        assert_eq!(settings, Settings::default());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn unsaved_friend_is_not_kept_in_memory() {
+        let mut settings = Settings::default();
+        let error = save_friend(&mut settings, "joel", "joel@example.com", None).unwrap_err().to_string();
+        assert!(error.contains("no user configuration folder"), "unexpected error: {error}");
+        assert_eq!(settings, Settings::default());
+    }
 
     #[test]
     fn summary_reports_password_and_default_removed() {

@@ -63,11 +63,13 @@ joel,bob dinner at 8?       one mail to several people
 gang movie tonight?         send to a named group
 /to gang                    later lines go to gang without naming it (/to alone clears)
 @bob see you there          send to someone else once while /to is set
+/add joel joel@example.com  save a friend, as `hermes add` does
+/friends                    list your friends and groups
 /help                       list these commands
 /quit                       stop (Ctrl+C also works)
 ```
 
-Recipients follow the same rules as `hermes send`. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
+Recipients follow the same rules as `hermes send`. A friend added with `/add` is saved to the settings file and counts immediately: their messages are shown and they can be messaged, without restarting the window. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
 
 - Only messages whose From address is a saved friend are shown (group members are always saved friends); other mail is skipped silently. `--all` shows messages from anyone. The From address is not authenticated, so this keeps unwanted chat mail out of view rather than proving who sent a message.
 - `--quiet` turns off the bell.

@@ -6,6 +6,8 @@
 //! by the text. After `/to <recipients>` sets a default recipient, whole lines
 //! go there; a line starting with `@recipients` still sends elsewhere once.
 //! Recipients are resolved later, with the same rules as `hermes send`.
+//! `/add` and `/friends` do what `hermes add` and `hermes friends` do,
+//! without leaving the window.
 
 /// What a typed line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,10 @@ pub enum Input {
     SetTarget(String),
     /// Forget the default recipients.
     ClearTarget,
+    /// Save a friend, as `hermes add` does.
+    AddFriend { nickname: String, address: String },
+    /// List saved friends and groups, as `hermes friends` does.
+    ListFriends,
     /// Send `body` to the recipients in `to`.
     Send { to: String, body: String },
     /// The line could not be used; the text explains why.
@@ -65,6 +71,11 @@ fn parse_command(command: &str) -> Input {
             "/to takes one nickname, group or address, or a comma-separated list without spaces".to_owned(),
         ),
         "to" => Input::SetTarget(rest.to_owned()),
+        "add" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [nickname, address] => Input::AddFriend { nickname: (*nickname).to_owned(), address: (*address).to_owned() },
+            _ => Input::Problem("use /add <nickname> <address>, for example /add joel joel@example.com".to_owned()),
+        },
+        "friends" => Input::ListFriends,
         _ => Input::Problem(format!("unknown command /{name}; type /help for the list")),
     }
 }
@@ -83,6 +94,8 @@ pub fn help_lines() -> Vec<&'static str> {
         "  <recipients> <message>   send, e.g. `joel hello` or `joel,bob dinner at 8?` or `gang movie tonight?`",
         "  /to <recipients>         send later lines there without naming them; /to alone clears it",
         "  @<recipients> <message>  send to someone else once while /to is set",
+        "  /add <nickname> <address>  save a friend; they count for incoming messages and as a recipient right away",
+        "  /friends                 list your friends and groups",
         "  /help                    show this help",
         "  /quit                    stop watching (Ctrl+C also works)",
     ]
@@ -154,9 +167,31 @@ mod tests {
     }
 
     #[test]
+    fn add_takes_a_nickname_and_an_address() {
+        assert_eq!(
+            parse_line("/add joel joel@example.com", None),
+            Input::AddFriend { nickname: "joel".into(), address: "joel@example.com".into() }
+        );
+        assert_eq!(
+            parse_line("/ADD  Joel   joel@example.com ", Some("gang")),
+            Input::AddFriend { nickname: "Joel".into(), address: "joel@example.com".into() }
+        );
+        for wrong in ["/add", "/add joel", "/add joel joel@example.com extra"] {
+            let Input::Problem(message) = parse_line(wrong, None) else { panic!("{wrong:?} should be a problem") };
+            assert!(message.contains("/add <nickname> <address>"), "unexpected message: {message}");
+        }
+    }
+
+    #[test]
+    fn friends_lists_saved_friends() {
+        assert_eq!(parse_line("/friends", None), Input::ListFriends);
+        assert_eq!(parse_line("/Friends", Some("gang")), Input::ListFriends);
+    }
+
+    #[test]
     fn help_mentions_every_command() {
         let help = help_lines().join("\n");
-        for needle in ["/to", "/help", "/quit", "@", "Ctrl+C"] {
+        for needle in ["/to", "/add", "/friends", "/help", "/quit", "@", "Ctrl+C"] {
             assert!(help.contains(needle), "help should mention {needle}");
         }
     }
