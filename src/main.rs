@@ -17,6 +17,7 @@
 mod chat;
 mod cli;
 mod config;
+mod console;
 mod contacts;
 mod message;
 mod secrets;
@@ -295,6 +296,10 @@ async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
 /// input is not a terminal, typed input is not read and the window only
 /// watches.
 ///
+/// Everything the window prints goes through one [`console::Console`], so a
+/// message that arrives while a line is being typed appears above it and the
+/// typed text is redrawn intact below.
+///
 /// The watcher and the typed-line handler share one copy of the settings, so
 /// a friend added with `/add` counts for the incoming filter and as a send
 /// target straight away. Both run on this thread and never hold a borrow
@@ -313,42 +318,39 @@ async fn watch(
     }
     let settings = RefCell::new(settings.clone());
 
-    // Reading the console blocks, so it runs on its own thread and hands each
-    // line to the async side. When `main` returns, the process ends and this
-    // thread with it, even while it is still waiting for input.
     let interactive = std::io::stdin().is_terminal();
     let (lines_tx, mut lines_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    if interactive {
-        std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
-                if lines_tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        println!("Type `<nickname> <message>` to send; /help lists the commands.");
-    }
+    let console = if interactive {
+        let console = console::start_input(lines_tx);
+        console.line("Type `<nickname> <message>` to send; /help lists the commands.");
+        console
+    } else {
+        console::Console::plain()
+    };
     let mut connected_before = false;
     let mut on_event = |event: watch::WatchEvent<'_>| match event {
         watch::WatchEvent::Connected { folder } => {
             if connected_before {
-                println!("Reconnected.");
+                console.line("Reconnected.");
             } else {
                 let who = if show_all { "anyone" } else { "your friends" };
                 let stop = if interactive { "/quit or Ctrl+C" } else { "Ctrl+C" };
-                println!("Watching {folder} for new messages from {who}. {stop} stops.");
+                console.line(&format!("Watching {folder} for new messages from {who}. {stop} stops."));
                 connected_before = true;
             }
         }
         watch::WatchEvent::Message(message) => {
             let settings = settings.borrow();
             if watch::should_show(message, &settings, show_all, account) {
-                println!("{}", watch::notification(&view::inbox_line(message, &settings, account), bell));
+                console.line(&watch::notification(&view::inbox_line(message, &settings, account), bell));
             }
         }
         watch::WatchEvent::Disconnected { error, retry_in } => {
-            eprintln!("Connection lost: {}. Reconnecting in {} s.", view::clean(&error), retry_in.as_secs());
+            console.error(&format!(
+                "Connection lost: {}. Reconnecting in {} s.",
+                view::clean(&error),
+                retry_in.as_secs()
+            ));
         }
     };
 
@@ -361,9 +363,9 @@ async fn watch(
     let criteria = || watch::chat_criteria(&contacts::friend_addresses(&settings.borrow()));
     tokio::select! {
         watched = transport.watch(&criteria, &mut on_event) => watched?,
-        chatted = chat_input(&transport, account, &settings, path, &mut lines_rx), if interactive => chatted,
+        chatted = chat_input(&transport, account, &settings, path, &console, &mut lines_rx), if interactive => chatted,
     }
-    println!("Stopped watching.");
+    console.line("Stopped watching.");
     Ok(())
 }
 
@@ -376,40 +378,41 @@ async fn chat_input(
     account: &str,
     settings: &RefCell<Settings>,
     path: Option<&Path>,
+    console: &console::Console,
     lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
     let mut target: Option<String> = None;
     while let Some(line) = lines.recv().await {
         match chat::parse_line(&line, target.as_deref()) {
             chat::Input::Nothing => {}
-            chat::Input::Help => chat::help_lines().iter().for_each(|line| println!("{line}")),
+            chat::Input::Help => console.lines(chat::help_lines()),
             chat::Input::Quit => return,
             chat::Input::ClearTarget => {
                 target = None;
-                println!("No default recipient; start each line with a nickname, group or address.");
+                console.line("No default recipient; start each line with a nickname, group or address.");
             }
             chat::Input::SetTarget(spec) => match contacts::resolve_recipients(&settings.borrow(), &spec) {
                 Ok(_) => {
-                    println!("Lines now go to {spec}; /to alone clears it, @<nickname> sends elsewhere once.");
+                    console.line(&format!(
+                        "Lines now go to {spec}; /to alone clears it, @<nickname> sends elsewhere once."
+                    ));
                     target = Some(spec);
                 }
-                Err(error) => eprintln!("error: {error:#}"),
+                Err(error) => console.error(&format!("error: {error:#}")),
             },
             chat::Input::AddFriend { nickname, address } => {
                 match save_friend(&mut settings.borrow_mut(), &nickname, &address, path) {
-                    Ok(line) => println!("{line}"),
-                    Err(error) => eprintln!("error: {error:#}"),
+                    Ok(line) => console.line(&line),
+                    Err(error) => console.error(&format!("error: {error:#}")),
                 }
             }
             chat::Input::SetGroup { name, members } => {
                 match save_group(&mut settings.borrow_mut(), &name, &members, path) {
-                    Ok(line) => println!("{line}"),
-                    Err(error) => eprintln!("error: {error:#}"),
+                    Ok(line) => console.line(&line),
+                    Err(error) => console.error(&format!("error: {error:#}")),
                 }
             }
-            chat::Input::ListFriends => {
-                view::friends_listing(&settings.borrow()).iter().for_each(|line| println!("{line}"));
-            }
+            chat::Input::ListFriends => console.lines(view::friends_listing(&settings.borrow())),
             chat::Input::Send { to, body } => {
                 // Resolve and build under a short borrow; the send itself awaits
                 // without holding it, so the watcher can read the settings meanwhile.
@@ -421,7 +424,7 @@ async fn chat_input(
                 let (outgoing, recipients) = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        eprintln!("error: {error:#}");
+                        console.error(&format!("error: {error:#}"));
                         continue;
                     }
                 };
@@ -430,12 +433,12 @@ async fn chat_input(
                         let date = mail_parser::DateTime::from_timestamp(outgoing.date).to_rfc3339();
                         let settings = settings.borrow();
                         let group = recipients.group.as_deref();
-                        println!("{}", view::sent_line(&settings, &recipients.addresses, group, &body, &date));
+                        console.line(&view::sent_line(&settings, &recipients.addresses, group, &body, &date));
                     }
-                    Err(error) => eprintln!("error: {error:#}"),
+                    Err(error) => console.error(&format!("error: {error:#}")),
                 }
             }
-            chat::Input::Problem(message) => eprintln!("{message}"),
+            chat::Input::Problem(message) => console.error(&message),
         }
     }
 }

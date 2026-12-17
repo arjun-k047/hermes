@@ -6,8 +6,9 @@
 //! connection drops. "Chat mail" here means Hermes mail (with the marker
 //! header) or any mail from a saved friend, which is how replies written in
 //! a mail app are found; [`chat_criteria`] builds that search and
-//! [`should_show`] / [`shown_in_inbox`] decide what is displayed. Typed input
-//! is handled by [`crate::chat`] and `main`. This module holds the parts that
+//! [`should_show`] / [`shown_in_inbox`] decide what is displayed. Typed lines
+//! are read and the window's output is printed by [`crate::console`], parsed by
+//! [`crate::chat`] and acted on in `main`. This module holds the parts that
 //! need no network.
 
 use std::time::Duration;

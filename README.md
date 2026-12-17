@@ -95,8 +95,8 @@ Recipients follow the same rules as `hermes send`. Friends added with `/add` and
 - Only messages whose From address is a saved friend are shown (group members are always saved friends); other mail is skipped silently. `--all` shows Hermes mail from anyone. Ordinary mail, such as a reply written in a mail app, is shown only from saved friends, even with `--all`, so the rest of your mailbox never appears. Your own mail is not shown again; the window prints what you send as you send it. The From address is not authenticated, so this keeps unwanted mail out of view rather than proving who sent a message.
 - `--quiet` turns off the bell.
 - IDLE is renewed every nine minutes, before Gmail drops an idle connection. If the connection drops anyway, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login stops the command instead of retrying.
-- Input is read line by line from the console, so a message that arrives while you are typing is printed in the middle of your line; what you typed is kept and is sent when you press Enter.
-- End of input (Ctrl+Z then Enter on Windows, Ctrl+D elsewhere) also stops the window. When standard input is not a terminal, the window only watches. Watching never marks mail as read.
+- Typing happens on a prompt line (`> `) at the bottom. A message that arrives while you are typing is printed above it on its own line, and what you had typed is drawn again below, ready to finish. The up arrow brings back earlier lines. This works in cmd, PowerShell and Windows Terminal as well as Unix terminals.
+- Ctrl+D on an empty line also stops the window. When standard input is not a terminal, the window only watches. Watching never marks mail as read.
 
 ### Nicknames, friends and groups
 

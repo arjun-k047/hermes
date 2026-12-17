@@ -8,6 +8,12 @@ All notable changes to Hermes are listed here. The format follows
 
 ### Fixed
 
+- A message that arrives in `hermes watch` while a line is being typed no
+  longer lands in the middle of that line. Input is now read by a line editor
+  with a `> ` prompt: the message is printed above it on its own line and the
+  typed text is drawn again below. Works in cmd, PowerShell and Windows
+  Terminal. Earlier lines can be recalled with the up arrow, and Ctrl+D on an
+  empty line stops the window.
 - `hermes watch` renews IMAP IDLE every nine minutes instead of ten. Gmail
   resets connections left in IDLE for about ten minutes, which showed up as
   "could not end IMAP IDLE" followed by a reconnect.
@@ -76,5 +82,6 @@ All notable changes to Hermes are listed here. The format follows
   app password is never written there.
 - MIT license.
 
+[Unreleased]: https://github.com/arjun-k047/hermes/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/arjun-k047/hermes/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/arjun-k047/hermes/releases/tag/v0.1.0

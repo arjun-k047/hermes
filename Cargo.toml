@@ -17,11 +17,19 @@ lettre = { version = "=0.11.26", default-features = false, features = ["smtp-tra
 mail-builder = "=2.0.2"
 mail-parser = "=1.0.6"
 rpassword = "=7.5.5"
+rustyline = { version = "=19.0.0", default-features = false }
 serde = { version = "=1.0.230", features = ["derive"] }
 tokio = { version = "=1.54.2", default-features = false, features = ["rt", "macros", "net", "io-util", "time", "signal", "sync"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "=1.2.3"
 webpki-roots = "=1.0.12"
+
+# Used to put the terminal back as it was when the chat window closes.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
 
 [profile.release]
 strip = true
