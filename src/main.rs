@@ -22,6 +22,7 @@ mod cli;
 mod config;
 mod console;
 mod contacts;
+mod firebase;
 mod invite;
 mod message;
 mod secrets;

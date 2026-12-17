@@ -1,0 +1,58 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "emailToUid": {
+      "$emailKey": {
+        ".read": "auth != null && auth.token.email_verified == true",
+        ".write": "auth != null && auth.token.email_verified == true && $emailKey == auth.token.email.toLowerCase().replace('.', ',')",
+        ".validate": "newData.val() == auth.uid"
+      }
+    },
+    "contacts": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid && auth.token.email_verified == true",
+        "$otherUid": {
+          ".validate": "newData.isBoolean()"
+        }
+      }
+    },
+    "inbox": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        "$messageId": {
+          ".write": "auth != null && auth.token.email_verified == true && ((!data.exists() && newData.exists() && (root.child('contacts').child($uid).child(auth.uid).val() == true || newData.child('kind').val() == 'invite')) || (auth.uid == $uid && !newData.exists()))",
+          ".validate": "newData.hasChildren(['from', 'fromEmail', 'to', 'body', 'sentAt', 'kind'])",
+          "from": { ".validate": "newData.val() == auth.uid" },
+          "fromEmail": { ".validate": "newData.val() == auth.token.email.toLowerCase()" },
+          "fromName": { ".validate": "newData.isString() && newData.val().length <= 40" },
+          "to": { "$index": { ".validate": "newData.isString() && newData.val().length <= 254" } },
+          "group": { ".validate": "newData.isString() && newData.val().length <= 32" },
+          "body": { ".validate": "newData.isString() && newData.val().length <= 4000" },
+          "sentAt": { ".validate": "newData.isNumber() && newData.val() <= now" },
+          "kind": { ".validate": "newData.val() == 'chat' || newData.val() == 'invite' || newData.val() == 'accept'" },
+          "$other": { ".validate": false }
+        }
+      }
+    },
+    "sent": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        "$messageId": {
+          ".write": "auth != null && auth.uid == $uid && auth.token.email_verified == true",
+          ".validate": "newData.hasChildren(['from', 'fromEmail', 'to', 'body', 'sentAt', 'kind'])",
+          "from": { ".validate": "newData.val() == auth.uid" },
+          "fromEmail": { ".validate": "newData.val() == auth.token.email.toLowerCase()" },
+          "fromName": { ".validate": "newData.isString() && newData.val().length <= 40" },
+          "to": { "$index": { ".validate": "newData.isString() && newData.val().length <= 254" } },
+          "group": { ".validate": "newData.isString() && newData.val().length <= 32" },
+          "body": { ".validate": "newData.isString() && newData.val().length <= 4000" },
+          "sentAt": { ".validate": "newData.isNumber() && newData.val() <= now" },
+          "kind": { ".validate": "newData.val() == 'chat' || newData.val() == 'invite' || newData.val() == 'accept'" },
+          "$other": { ".validate": false }
+        }
+      }
+    }
+  }
+}

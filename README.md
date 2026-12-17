@@ -159,13 +159,13 @@ On Windows the project builds with the `x86_64-pc-windows-gnu` target and a MinG
 
 Not built yet, roughly in order:
 
-1. Local message history that survives a restart.
-2. A setup wizard that checks the login and writes a ready Gmail filter.
-3. A full-screen terminal chat view.
-4. Published Linux release builds (Windows builds are attached to the GitHub releases).
-5. OpenPGP end-to-end encryption, using keys exported from OpenKeychain.
-6. Hermes 2: an optional real-time relay for near-instant delivery, with email as the fallback.
-7. Later: Firebase as an optional backend, for more messages a day than Gmail's sending limit allows.
+1. Firebase as a backend: live delivery through a Firebase Realtime Database, sign-in with Firebase Authentication, and Gmail kept as an optional fallback (design in [docs/firebase.md](docs/firebase.md)).
+2. Local message history that survives a restart.
+3. A setup wizard that checks the login and, for Gmail, writes a ready filter.
+4. A full-screen terminal chat view.
+5. Published Linux release builds (Windows builds are attached to the GitHub releases).
+6. OpenPGP end-to-end encryption, using keys exported from OpenKeychain.
+7. Hermes 2: an optional real-time relay on a phone, with email as the fallback.
 
 ## License
 

@@ -1,0 +1,488 @@
+//! Firebase backend: the parts that need no network.
+//!
+//! Hermes can carry chat through a Firebase project instead of, or alongside,
+//! Gmail. The design is described in `docs/firebase.md`; in short:
+//!
+//! - Users sign in with Firebase Authentication (email and password) over its
+//!   REST API. The ID token is sent with each database request; the refresh
+//!   token is kept in the system keyring.
+//! - Messages go through the Realtime Database, which streams changes over
+//!   HTTPS as server-sent events, so a client needs no Firebase SDK. Each
+//!   message is written once into every recipient's inbox
+//!   (`/inbox/<uid>/<id>`) and once into the sender's `/sent/<uid>`, in one
+//!   multi-path update. Only the owner of an inbox can read it.
+//! - The security rules (`firebase/database.rules.json`) accept a message
+//!   into an inbox only from someone its owner has accepted, except
+//!   invitations, which become chat requests as with Gmail.
+//!
+//! This module holds address keys, push IDs, request URLs, the message
+//! format and the event-stream parser. The HTTP client that uses them is
+//! added once the Firebase project exists.
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::config::base_address;
+use crate::message::{ChatMessage, Kind};
+
+/// Firebase Authentication REST endpoints, under Google's Identity Toolkit API.
+const AUTH_BASE: &str = "https://identitytoolkit.googleapis.com/v1/accounts";
+/// Endpoint that exchanges a refresh token for a new ID token.
+const TOKEN_URL: &str = "https://securetoken.googleapis.com/v1/token";
+/// Characters of a Firebase push ID, in sort order.
+const PUSH_CHARS: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+
+/// The two values a client needs to reach the Hermes Firebase project.
+///
+/// Neither is secret: the Web API key identifies the project to Firebase
+/// Authentication, and access to data is decided by the security rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirebaseConfig {
+    api_key: String,
+    database_url: String,
+}
+
+/// A Firebase Authentication REST call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthCall {
+    /// Create an account with an email address and password.
+    SignUp,
+    /// Sign in with an email address and password.
+    SignIn,
+    /// Send a verification or password-reset email.
+    SendCode,
+    /// Read the account, for example to see whether the email is verified.
+    Lookup,
+}
+
+impl FirebaseConfig {
+    /// Checks and stores the project's Web API key and Realtime Database URL.
+    ///
+    /// The URL must use HTTPS and a Firebase database host
+    /// (`*.firebasedatabase.app` or `*.firebaseio.com`); a trailing `/` is dropped.
+    pub fn new(api_key: &str, database_url: &str) -> Result<Self> {
+        let api_key = api_key.trim();
+        if api_key.is_empty() || !api_key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            bail!("the Firebase Web API key is empty or contains unexpected characters");
+        }
+        let database_url = database_url.trim().trim_end_matches('/');
+        let Some(host) = database_url.strip_prefix("https://") else {
+            bail!("the Firebase database URL must start with https://");
+        };
+        let firebase_host = [".firebasedatabase.app", ".firebaseio.com"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix) && host.len() > suffix.len());
+        if !firebase_host || host.contains(['/', '?', '#', '@']) {
+            bail!("{database_url} is not a Firebase Realtime Database URL");
+        }
+        Ok(Self { api_key: api_key.to_owned(), database_url: database_url.to_owned() })
+    }
+
+    /// URL of a Firebase Authentication call.
+    pub fn auth_url(&self, call: AuthCall) -> String {
+        let method = match call {
+            AuthCall::SignUp => "signUp",
+            AuthCall::SignIn => "signInWithPassword",
+            AuthCall::SendCode => "sendOobCode",
+            AuthCall::Lookup => "lookup",
+        };
+        format!("{AUTH_BASE}:{method}?key={}", self.api_key)
+    }
+
+    /// URL that exchanges a refresh token for a new ID token.
+    pub fn refresh_url(&self) -> String {
+        format!("{TOKEN_URL}?key={}", self.api_key)
+    }
+
+    /// REST URL of a database location (`path` without a leading `/`),
+    /// authenticated with `id_token`. An empty path is the database root.
+    pub fn data_url(&self, path: &str, id_token: &str) -> String {
+        format!("{}/{}.json?auth={id_token}", self.database_url, path.trim_matches('/'))
+    }
+}
+
+/// Returns the database key for an address: the address without a plus tag,
+/// in lower case, with `.` written as `,` (keys may not contain `.`).
+///
+/// Addresses containing characters that keys cannot hold (`$ # [ ] /` or
+/// control characters) are refused.
+pub fn email_key(address: &str) -> Result<String> {
+    crate::config::validate_address(address.trim())?;
+    let base = base_address(address);
+    if base.chars().any(|c| c.is_control() || matches!(c, '$' | '#' | '[' | ']' | '/')) {
+        bail!("{base} contains characters that Firebase cannot store in a key");
+    }
+    Ok(base.replace('.', ","))
+}
+
+/// Builds a push ID from a time in milliseconds and 12 random bytes.
+///
+/// Like the IDs Firebase clients create, it is 20 characters long, starts
+/// with the time, and sorts in the order the IDs were made.
+pub fn push_id(millis: u64, random: [u8; 12]) -> String {
+    let mut id = String::with_capacity(20);
+    // Eight characters of six bits each hold the time, most significant first.
+    for shift in (0..8).rev() {
+        id.push(PUSH_CHARS[((millis >> (shift * 6)) & 63) as usize] as char);
+    }
+    for byte in random {
+        id.push(PUSH_CHARS[(byte & 63) as usize] as char);
+    }
+    id
+}
+
+/// A message as stored in the Realtime Database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Envelope {
+    /// The sender's user ID; the rules check it against the signed-in user.
+    pub from: String,
+    /// The sender's address in lower case; also checked by the rules.
+    pub from_email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    /// Every recipient's address, so group messages can be shown as such.
+    pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub body: String,
+    /// Milliseconds since 1970, set by the database server when written.
+    #[serde(default)]
+    pub sent_at: i64,
+    /// `chat`, `invite` or `accept`.
+    pub kind: String,
+}
+
+impl Envelope {
+    /// The JSON written for this message, with `sentAt` left for the server
+    /// to fill in, so the time cannot be forged by the sender's clock.
+    pub fn write_value(&self) -> Value {
+        let mut value = serde_json::to_value(self).expect("an envelope always serialises");
+        value["sentAt"] = json!({ ".sv": "timestamp" });
+        value
+    }
+
+    /// The message as the rest of Hermes sees it. Unknown kinds read as chat.
+    pub fn to_chat_message(&self, id: &str) -> ChatMessage {
+        let date = mail_parser::DateTime::from_timestamp(self.sent_at.div_euclid(1000)).to_rfc3339();
+        ChatMessage {
+            from: self.from_email.clone(),
+            from_name: self.from_name.clone(),
+            to: self.to.clone(),
+            group: self.group.as_deref().and_then(|group| crate::contacts::validate_nickname(group).ok()),
+            body: self.body.clone(),
+            message_id: Some(id.to_owned()),
+            in_reply_to: None,
+            date: Some(date),
+            hermes: true,
+            kind: Kind::from_header(&self.kind),
+        }
+    }
+}
+
+/// The name a [`Kind`] has in the database.
+pub fn kind_name(kind: Kind) -> &'static str {
+    kind.header_value().unwrap_or("chat")
+}
+
+/// Builds the multi-path update that delivers `envelope` as `id` into each
+/// recipient's inbox and the sender's sent folder.
+pub fn fan_out(envelope: &Envelope, id: &str, recipient_uids: &[String]) -> Value {
+    let value = envelope.write_value();
+    let mut update = Map::new();
+    for uid in recipient_uids {
+        update.insert(format!("inbox/{uid}/{id}"), value.clone());
+    }
+    update.insert(format!("sent/{}/{id}", envelope.from), value);
+    Value::Object(update)
+}
+
+/// One server-sent event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: String,
+    pub data: String,
+}
+
+/// Splits a server-sent event stream into events as chunks of it arrive.
+#[derive(Debug, Default)]
+pub struct SseParser {
+    pending: String,
+}
+
+impl SseParser {
+    /// Adds a chunk of the stream and returns the events it completed.
+    /// Partial events are kept until the rest arrives.
+    pub fn feed(&mut self, chunk: &str) -> Vec<SseEvent> {
+        self.pending.push_str(&chunk.replace("\r\n", "\n"));
+        let mut events = Vec::new();
+        while let Some(end) = self.pending.find("\n\n") {
+            let block: String = self.pending.drain(..end + 2).collect();
+            let mut event = String::new();
+            let mut data: Vec<&str> = Vec::new();
+            for line in block.lines() {
+                if let Some(value) = line.strip_prefix("event:") {
+                    event = value.trim().to_owned();
+                } else if let Some(value) = line.strip_prefix("data:") {
+                    data.push(value.strip_prefix(' ').unwrap_or(value));
+                }
+            }
+            // A block with neither field, such as a comment, is not an event.
+            if !event.is_empty() || !data.is_empty() {
+                events.push(SseEvent { event, data: data.join("\n") });
+            }
+        }
+        events
+    }
+}
+
+/// What an event on a streamed inbox means for Hermes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamChange {
+    /// Messages added or changed, with their IDs, oldest first.
+    Messages(Vec<(String, Envelope)>),
+    /// The server is checking that the connection is alive.
+    KeepAlive,
+    /// The rules no longer allow reading the location.
+    Cancelled,
+    /// The ID token expired; sign in again and reopen the stream.
+    AuthRevoked,
+    /// Anything else, such as a deletion; nothing to show.
+    Ignored,
+}
+
+/// Interprets one event of a streamed `/inbox/<uid>` location.
+///
+/// Entries that do not parse as a message are skipped rather than failing
+/// the whole event.
+pub fn stream_change(event: &SseEvent) -> Result<StreamChange> {
+    match event.event.as_str() {
+        "put" | "patch" => {}
+        "keep-alive" => return Ok(StreamChange::KeepAlive),
+        "cancel" => return Ok(StreamChange::Cancelled),
+        "auth_revoked" => return Ok(StreamChange::AuthRevoked),
+        _ => return Ok(StreamChange::Ignored),
+    }
+    #[derive(Deserialize)]
+    struct Update {
+        path: String,
+        data: Value,
+    }
+    let update: Update = serde_json::from_str(&event.data)?;
+    let mut messages: Vec<(String, Envelope)> = match (update.path.trim_matches('/'), update.data) {
+        (_, Value::Null) => Vec::new(),
+        // The whole inbox, or several messages at once: a map of ID to message.
+        ("", Value::Object(entries)) => entries
+            .into_iter()
+            .filter_map(|(id, entry)| Some((id, serde_json::from_value(entry).ok()?)))
+            .collect(),
+        // One message at its own path. Deeper paths are changes to a field.
+        (id, entry) if !id.contains('/') => {
+            serde_json::from_value(entry).ok().map(|envelope| (id.to_owned(), envelope)).into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
+    if messages.is_empty() {
+        return Ok(StreamChange::Ignored);
+    }
+    // Push IDs sort by creation time.
+    messages.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(StreamChange::Messages(messages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> FirebaseConfig {
+        FirebaseConfig::new("AIzaTestKey", "https://hermes-chat-default-rtdb.asia-southeast1.firebasedatabase.app/").unwrap()
+    }
+
+    fn envelope() -> Envelope {
+        Envelope {
+            from: "uid-alice".into(),
+            from_email: "alice@example.com".into(),
+            from_name: Some("Alice".into()),
+            to: vec!["bob@example.com".into()],
+            group: None,
+            body: "hello".into(),
+            sent_at: 1_797_500_000_000,
+            kind: "chat".into(),
+        }
+    }
+
+    #[test]
+    fn config_needs_https_and_a_firebase_host() {
+        assert!(FirebaseConfig::new("key", "https://x-default-rtdb.europe-west1.firebasedatabase.app").is_ok());
+        assert!(FirebaseConfig::new("key", "https://x.firebaseio.com").is_ok());
+        for bad in [
+            "http://x-default-rtdb.firebasedatabase.app",
+            "https://example.com",
+            "https://firebasedatabase.app.example.com",
+            "x.firebaseio.com",
+        ] {
+            assert!(FirebaseConfig::new("key", bad).is_err(), "{bad} should be refused");
+        }
+        assert!(FirebaseConfig::new("", "https://x.firebaseio.com").is_err());
+        assert!(FirebaseConfig::new("two words", "https://x.firebaseio.com").is_err());
+    }
+
+    #[test]
+    fn urls_use_https_endpoints() {
+        let config = config();
+        assert_eq!(
+            config.auth_url(AuthCall::SignIn),
+            "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=AIzaTestKey"
+        );
+        assert!(config.auth_url(AuthCall::SignUp).contains("accounts:signUp?key="));
+        assert!(config.auth_url(AuthCall::SendCode).contains("accounts:sendOobCode?key="));
+        assert!(config.auth_url(AuthCall::Lookup).contains("accounts:lookup?key="));
+        assert_eq!(config.refresh_url(), "https://securetoken.googleapis.com/v1/token?key=AIzaTestKey");
+        assert_eq!(
+            config.data_url("inbox/uid-bob", "TOKEN"),
+            "https://hermes-chat-default-rtdb.asia-southeast1.firebasedatabase.app/inbox/uid-bob.json?auth=TOKEN"
+        );
+        assert_eq!(
+            config.data_url("", "TOKEN"),
+            "https://hermes-chat-default-rtdb.asia-southeast1.firebasedatabase.app/.json?auth=TOKEN"
+        );
+    }
+
+    #[test]
+    fn email_keys_drop_dots_plus_tags_and_case() {
+        assert_eq!(email_key("Joel.K+hermes@Example.com").unwrap(), "joel,k@example,com");
+        assert_eq!(email_key("bob@example.com").unwrap(), "bob@example,com");
+        for bad in ["a$b@example.com", "a#b@example.com", "a[b]@example.com", "a/b@example.com", "not-an-address"] {
+            assert!(email_key(bad).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn push_ids_are_twenty_characters_and_sort_by_time() {
+        let early = push_id(1_797_500_000_000, [0; 12]);
+        let later = push_id(1_797_500_000_001, [0; 12]);
+        let much_later = push_id(1_897_500_000_000, [255; 12]);
+        assert_eq!(early.len(), 20);
+        assert!(early < later && later < much_later, "{early} {later} {much_later}");
+        assert!(early.bytes().all(|byte| PUSH_CHARS.contains(&byte)));
+        assert_ne!(push_id(5, [1; 12]), push_id(5, [2; 12]), "random part differs");
+        assert_eq!(&push_id(0, [0; 12])[..8], "--------");
+    }
+
+    #[test]
+    fn written_messages_leave_the_time_to_the_server() {
+        let value = envelope().write_value();
+        assert_eq!(value["sentAt"], json!({ ".sv": "timestamp" }));
+        assert_eq!(value["fromEmail"], "alice@example.com");
+        assert_eq!(value["kind"], "chat");
+        assert!(value.get("group").is_none(), "absent fields are not written");
+    }
+
+    #[test]
+    fn stored_messages_read_as_chat_messages() {
+        let mut stored = envelope();
+        stored.group = Some("team".into());
+        let message = stored.to_chat_message("-Nabc");
+        assert_eq!(message.from, "alice@example.com");
+        assert_eq!(message.from_name.as_deref(), Some("Alice"));
+        assert_eq!(message.to, vec!["bob@example.com".to_owned()]);
+        assert_eq!(message.group.as_deref(), Some("team"));
+        assert_eq!(message.body, "hello");
+        assert_eq!(message.message_id.as_deref(), Some("-Nabc"));
+        assert!(message.hermes);
+        assert_eq!(message.kind, Kind::Chat);
+        assert_eq!(message.date.as_deref(), Some("2026-12-17T09:33:20Z"));
+
+        stored.kind = "invite".into();
+        assert_eq!(stored.to_chat_message("x").kind, Kind::Invite);
+        stored.kind = "reaction".into();
+        assert_eq!(stored.to_chat_message("x").kind, Kind::Chat);
+        stored.group = Some("not a valid name!".into());
+        assert_eq!(stored.to_chat_message("x").group, None, "group names are checked as in mail");
+    }
+
+    #[test]
+    fn kind_names_match_the_rules() {
+        assert_eq!(kind_name(Kind::Chat), "chat");
+        assert_eq!(kind_name(Kind::Invite), "invite");
+        assert_eq!(kind_name(Kind::Accept), "accept");
+    }
+
+    #[test]
+    fn fan_out_reaches_every_inbox_and_the_sent_folder() {
+        let update = fan_out(&envelope(), "-Nid", &["uid-bob".to_owned(), "uid-carol".to_owned()]);
+        let paths: Vec<&str> = update.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(paths, vec!["inbox/uid-bob/-Nid", "inbox/uid-carol/-Nid", "sent/uid-alice/-Nid"]);
+        assert_eq!(update["inbox/uid-bob/-Nid"], envelope().write_value());
+    }
+
+    #[test]
+    fn events_are_split_across_chunks() {
+        let mut parser = SseParser::default();
+        assert_eq!(parser.feed("event: put\r\ndata: {\"path\":"), vec![]);
+        let events = parser.feed("\"/\",\"data\":null}\r\n\r\nevent: keep-alive\ndata: null\n\n: comment\n\nevent: pa");
+        assert_eq!(
+            events,
+            vec![
+                SseEvent { event: "put".into(), data: "{\"path\":\"/\",\"data\":null}".into() },
+                SseEvent { event: "keep-alive".into(), data: "null".into() },
+            ]
+        );
+        assert_eq!(parser.feed("tch\ndata: a\ndata: b\n\n"), vec![SseEvent { event: "patch".into(), data: "a\nb".into() }]);
+    }
+
+    fn event(kind: &str, data: Value) -> SseEvent {
+        SseEvent { event: kind.into(), data: data.to_string() }
+    }
+
+    #[test]
+    fn the_first_snapshot_lists_messages_oldest_first() {
+        let mut second = envelope();
+        second.body = "second".into();
+        let snapshot = event(
+            "put",
+            json!({ "path": "/", "data": { "-Nb": second.clone(), "-Na": envelope(), "-Nbad": { "nope": 1 } } }),
+        );
+        assert_eq!(
+            stream_change(&snapshot).unwrap(),
+            StreamChange::Messages(vec![("-Na".into(), envelope()), ("-Nb".into(), second)])
+        );
+    }
+
+    #[test]
+    fn a_new_message_arrives_at_its_own_path() {
+        let added = event("put", json!({ "path": "/-Nc", "data": envelope() }));
+        assert_eq!(stream_change(&added).unwrap(), StreamChange::Messages(vec![("-Nc".into(), envelope())]));
+        let patched = event("patch", json!({ "path": "/", "data": { "-Nd": envelope() } }));
+        assert_eq!(stream_change(&patched).unwrap(), StreamChange::Messages(vec![("-Nd".into(), envelope())]));
+    }
+
+    #[test]
+    fn other_events_are_recognised() {
+        assert_eq!(stream_change(&event("put", json!({ "path": "/-Nc", "data": null }))).unwrap(), StreamChange::Ignored);
+        assert_eq!(stream_change(&event("put", json!({ "path": "/", "data": null }))).unwrap(), StreamChange::Ignored);
+        assert_eq!(stream_change(&event("keep-alive", Value::Null)).unwrap(), StreamChange::KeepAlive);
+        assert_eq!(stream_change(&event("cancel", Value::Null)).unwrap(), StreamChange::Cancelled);
+        assert_eq!(stream_change(&event("auth_revoked", json!("expired"))).unwrap(), StreamChange::AuthRevoked);
+        assert!(stream_change(&SseEvent { event: "put".into(), data: "not json".into() }).is_err());
+    }
+
+    #[test]
+    fn the_rules_file_is_valid_json_and_locks_the_root() {
+        let rules: Value = serde_json::from_str(include_str!("../firebase/database.rules.json")).unwrap();
+        let root = &rules["rules"];
+        assert_eq!(root[".read"], false);
+        assert_eq!(root[".write"], false);
+        let inbox = &root["inbox"]["$uid"];
+        assert_eq!(inbox[".read"], "auth != null && auth.uid == $uid");
+        let write = inbox["$messageId"][".write"].as_str().unwrap();
+        assert!(write.contains("email_verified == true") && write.contains("contacts"), "{write}");
+        for kind in ["chat", "invite", "accept"] {
+            assert!(inbox["$messageId"]["kind"][".validate"].as_str().unwrap().contains(kind));
+            assert_eq!(kind_name(Kind::from_header(kind)), kind);
+        }
+    }
+}
