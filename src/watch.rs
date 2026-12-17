@@ -1,9 +1,10 @@
-//! Helpers for `hermes watch`, the live inbox.
+//! Helpers for the receiving side of `hermes watch`, the chat window.
 //!
 //! The watch loop itself lives in [`crate::transport`]: it keeps one IMAP
 //! connection in IDLE, fetches chat mail newer than the last one seen when
 //! the server reports a change, and reconnects with growing delays when the
-//! connection drops. This module holds the parts that need no network.
+//! connection drops. Typed input is handled by [`crate::chat`] and `main`.
+//! This module holds the parts that need no network.
 
 use std::time::Duration;
 

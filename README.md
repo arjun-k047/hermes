@@ -2,7 +2,7 @@
 
 Hermes is a terminal messenger that carries plain-text chat messages, one-to-one or to a small group, as ordinary email through each person's own mail account. There is no Hermes server: both people run Hermes, and their mail provider delivers the messages.
 
-**Status:** an early command-line prototype. It sends and lists chat messages and supports nicknames, friends and group messages; see [Roadmap](#roadmap) for what is not built yet.
+**Status:** an early command-line prototype. It sends and lists chat messages, supports nicknames, friends and group messages, and has a live chat window that shows new messages as they arrive and sends what you type; see [Roadmap](#roadmap) for what is not built yet.
 
 > **Note:** messages are currently sent as ordinary, unencrypted email, so your mail provider can read them. End-to-end encryption is planned.
 
@@ -12,6 +12,7 @@ Hermes is a terminal messenger that carries plain-text chat messages, one-to-one
 - Every chat mail carries an `X-Hermes-Version: 1` header and the fixed subject `Hermes message`; threading uses the standard `Message-ID` and `In-Reply-To` headers.
 - Chat mail is addressed to the recipient's `+hermes` plus address, so a mail filter can keep it out of the inbox and file it under a `Hermes` label.
 - `hermes inbox` reads the `Hermes` folder read-only (falling back to `INBOX` if the label does not exist yet) and shows only mail that carries the Hermes header.
+- `hermes watch` keeps an IMAP connection open with IDLE, so new chat mail is shown as soon as the server reports it, and sends lines typed into the same window.
 
 ## Requirements
 
@@ -53,6 +54,21 @@ hermes rm you@example.com
 
 `s`, `i`, `w` and `rm` are short for `send`, `inbox`, `watch` and `remove`. Addresses are sent to their `+hermes` form.
 
+### Command reference
+
+| Command | Alias | Arguments and options | What it does |
+|---|---|---|---|
+| `hermes setup` | | `[ADDRESS] [--name NICKNAME]` | Saves the app password in the keyring and remembers the address and your nickname (asked for if `--name` is not given). |
+| `hermes send` | `s` | `RECIPIENTS MESSAGE...` | Sends one message; recipients are nicknames, group names or addresses, separated by commas. |
+| `hermes inbox` | `i` | `[-n COUNT]` | Lists the most recent chat messages (20 by default). |
+| `hermes watch` | `w` | `[--quiet / -q] [--all]` | Opens the chat window (see below). |
+| `hermes add` | | `NICKNAME ADDRESS` | Saves a friend, or changes an existing friend's address. |
+| `hermes friends` | | | Lists you, your friends and your groups. |
+| `hermes group` | | `NAME NICK1,NICK2` | Creates or replaces a named group of saved friends. |
+| `hermes remove` | `rm` | `NAME_OR_ADDRESS` | Removes a friend or group by name, or an address's saved app password. |
+
+Every command also accepts `--account ADDRESS` (or `-a`) to use another account; `hermes --version` and `hermes --help` show the version and the built-in help.
+
 ### Chat window
 
 `hermes watch` keeps one IMAP connection open with IDLE, so the server reports new mail as soon as it arrives, and prints each new chat message in the same format as `hermes inbox`, followed by the terminal bell. At the same time it reads lines typed into the window and sends them:
@@ -76,7 +92,7 @@ Recipients follow the same rules as `hermes send`. Friends added with `/add` and
 - `--quiet` turns off the bell.
 - IDLE is renewed every ten minutes. If the connection drops, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login stops the command instead of retrying.
 - Input is read line by line from the console, so a message that arrives while you are typing is printed in the middle of your line; what you typed is kept and is sent when you press Enter.
-- When standard input is not a terminal, the window only watches. Watching never marks mail as read.
+- End of input (Ctrl+Z then Enter on Windows, Ctrl+D elsewhere) also stops the window. When standard input is not a terminal, the window only watches. Watching never marks mail as read.
 
 ### Nicknames, friends and groups
 
@@ -114,7 +130,7 @@ Not built yet, roughly in order:
 
 1. Invitations, so mail from people you have not accepted is never shown, and local message history.
 2. A full-screen terminal chat view.
-3. Published Linux and Windows release builds with checksums.
+3. Published Linux release builds (Windows builds are attached to the GitHub releases).
 4. OpenPGP end-to-end encryption.
 5. Hermes 2: an optional real-time relay for near-instant delivery, with email as the fallback.
 

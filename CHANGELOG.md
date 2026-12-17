@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to Hermes are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [0.2.0] - unreleased
+
+### Added
+
+- `hermes watch` (alias `w`): a chat window that keeps one IMAP connection in
+  IDLE and prints new chat messages as they arrive, in the inbox format, with
+  the terminal bell (`--quiet` turns it off).
+  - Only messages whose From address is a saved friend are shown; `--all`
+    shows messages from anyone.
+  - IDLE is renewed every ten minutes; dropped connections are retried after
+    5 s, doubling up to one minute, and messages that arrived meanwhile are
+    shown after reconnecting. A rejected login stops the command.
+- Sending from the chat window: a line starting with recipients (nicknames,
+  group names, addresses or a comma list) sends the rest of the line, with the
+  same rules as `hermes send`. Sent messages are printed in the inbox layout.
+- Chat-window commands: `/to <recipients>` sets a default recipient (`/to`
+  alone clears it), `@<recipients> <message>` sends elsewhere once, `/add
+  <nickname> <address>`, `/group <name> <nick1,nick2>`, `/friends`, `/help` and
+  `/quit`. Friends and groups added in the window are saved and take effect
+  immediately.
+
+### Changed
+
+- `hermes add` and `hermes group` share their save logic with `/add` and
+  `/group`: the settings file is written before the change is applied in
+  memory, so a failed save leaves everything as it was.
+- The IMAP connect, folder, search and fetch steps are shared between
+  `hermes inbox` and `hermes watch`.
+
+## [0.1.0] - 2026-12-17
+
+### Added
+
+- `hermes setup [ADDRESS] [--name NICKNAME]`: stores the Gmail app password in
+  the operating system keyring and saves the default account and the user's
+  nickname, which is sent as the From display name.
+- `hermes send` (alias `s`): sends one message to friend nicknames, group
+  names or addresses; several recipients share one mail, and a named group is
+  sent in the `X-Hermes-Group` header.
+- `hermes inbox` (alias `i`): lists recent chat messages read-only, showing
+  sender nicknames and marking group messages; control characters are removed
+  before printing.
+- `hermes add`, `hermes friends`, `hermes group` and `hermes remove` (alias
+  `rm`) to manage friends, groups and saved app passwords.
+- Settings in `hermes/config.toml` under the user configuration folder; the
+  app password is never written there.
+- MIT license.
+
+[0.2.0]: https://github.com/arjun-k047/hermes/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/arjun-k047/hermes/releases/tag/v0.1.0
