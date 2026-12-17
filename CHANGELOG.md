@@ -24,6 +24,10 @@ All notable changes to Hermes are listed here. The format follows
 - `hermes inbox` and `hermes requests` combine Firebase and Gmail in time
   order; the chat window watches both. `hermes remove <address>` also deletes
   the Hermes sign-in.
+- Several accounts on one computer: each uses its own Hermes sign-in and its
+  own nickname (`[names]` in the settings file). Setting up another account
+  no longer makes it the default; `hermes setup --default` does. Adding your
+  own address as a friend is refused.
 - A `[firebase]` section in the settings file; builds can carry the
   project's Web API key and database URL (`HERMES_FIREBASE_API_KEY`,
   `HERMES_FIREBASE_DATABASE_URL` at build time).

@@ -77,7 +77,7 @@ hermes rm you@example.com
 
 | Command | Alias | Arguments and options | What it does |
 |---|---|---|---|
-| `hermes setup` | | `[ADDRESS] [--name NICKNAME] [--firebase]` | With `--firebase`, signs up or signs in to Hermes on Firebase and verifies the address by email; without it, saves a Gmail app password. Either way remembers the address and your nickname (asked for if `--name` is not given). |
+| `hermes setup` | | `[ADDRESS] [--name NICKNAME] [--firebase] [--default]` | With `--firebase`, signs up or signs in to Hermes on Firebase and verifies the address by email; without it, saves a Gmail app password. Either way remembers the address and its nickname (asked for if `--name` is not given). The first account set up becomes the default; `--default` makes a later one the default. |
 | `hermes send` | `s` | `RECIPIENTS MESSAGE...` | Sends one message; recipients are nicknames, group names or addresses, separated by commas. |
 | `hermes inbox` | `i` | `[-n COUNT]` | Lists the most recent chat messages (20 by default). |
 | `hermes watch` | `w` | `[--quiet / -q]` | Opens the chat window (see below). |
@@ -158,7 +158,7 @@ How it works, the data layout and the security rules: [docs/firebase.md](docs/fi
 
 ### Settings file
 
-`hermes setup`, `hermes add`, `hermes group`, `hermes accept` and `hermes ignore` store your default account, nickname, friends, groups and ignored addresses in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). A `[firebase]` section holds your Hermes user ID, and may set `api_key` and `database_url` to use another Firebase project. The app password and the Hermes sign-in are never stored there. To use another account for one command, pass `--account` before the recipients, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
+`hermes setup`, `hermes add`, `hermes group`, `hermes accept` and `hermes ignore` store your default account, nickname, friends, groups and ignored addresses in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). The nickname of the default account is `name`; other accounts used on the same computer keep theirs under `[names]`, so each sends under its own nickname. A `[firebase]` section may set `api_key` and `database_url` to use another Firebase project; whether an account is signed in to Hermes is decided by its sign-in in the keyring. The app password and the Hermes sign-in are never stored there. To use another account for one command, pass `--account` before the recipients, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
 
 ## Security notes
 
