@@ -42,12 +42,24 @@ hermes s team stand-up in 5 minutes
 # Show the 20 most recent chat messages (-n to change the count)
 hermes i
 
+# Stay open and print new messages from friends as they arrive (Ctrl+C stops)
+hermes w
+
 # Remove a friend or group, or an address's saved app password
 hermes rm bob
 hermes rm you@example.com
 ```
 
-`s`, `i` and `rm` are short for `send`, `inbox` and `remove`. Addresses are sent to their `+hermes` form.
+`s`, `i`, `w` and `rm` are short for `send`, `inbox`, `watch` and `remove`. Addresses are sent to their `+hermes` form.
+
+### Live inbox
+
+`hermes watch` keeps one IMAP connection open with IDLE, so the server reports new mail as soon as it arrives, and prints each new chat message in the same format as `hermes inbox`, followed by the terminal bell.
+
+- Only messages whose From address is a saved friend are shown (group members are always saved friends); other mail is skipped silently. `--all` shows messages from anyone. The From address is not authenticated, so this keeps unwanted chat mail out of view rather than proving who sent a message.
+- `--quiet` turns off the bell.
+- IDLE is renewed every ten minutes. If the connection drops, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login stops the command instead of retrying.
+- Ctrl+C stops it. Watching is read-only and never marks mail as read.
 
 ### Nicknames, friends and groups
 

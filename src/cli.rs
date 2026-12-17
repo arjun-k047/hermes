@@ -47,6 +47,16 @@ pub enum Command {
         #[arg(long, short = 'n', default_value_t = 20)]
         limit: usize,
     },
+    /// Stay open and print new chat messages from your friends as they arrive. Ctrl+C stops.
+    #[command(visible_alias = "w")]
+    Watch {
+        /// Do not ring the terminal bell for new messages.
+        #[arg(long, short = 'q')]
+        quiet: bool,
+        /// Show messages from anyone, not only saved friends and group members.
+        #[arg(long)]
+        all: bool,
+    },
     /// Save a friend under a nickname, or change the address of an existing one.
     Add {
         /// Short name to use instead of the address, for example bob.
@@ -157,6 +167,14 @@ mod tests {
             named.command,
             Command::Setup { address: Some("alice@example.com".into()), name: Some("Alice Liddell".into()) }
         );
+    }
+
+    #[test]
+    fn parses_watch_and_its_options() {
+        assert_eq!(parse(&["hermes", "watch"]).command, Command::Watch { quiet: false, all: false });
+        assert_eq!(parse(&["hermes", "w"]).command, Command::Watch { quiet: false, all: false });
+        assert_eq!(parse(&["hermes", "w", "--quiet"]).command, Command::Watch { quiet: true, all: false });
+        assert_eq!(parse(&["hermes", "watch", "-q", "--all"]).command, Command::Watch { quiet: true, all: true });
     }
 
     #[test]

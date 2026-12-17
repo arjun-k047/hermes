@@ -1,9 +1,10 @@
-//! Mail transport: SMTP for sending, IMAP for reading.
+//! Mail transport: SMTP for sending, IMAP for reading and watching.
 //!
 //! The chat code talks only to the [`Transport`] trait, so a different
 //! carrier (for example the Gmail API) can be added later without changes
 //! elsewhere. TLS is provided by rustls with the Mozilla root store.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,14 +16,19 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::config::{FALLBACK_FOLDER, HERMES_FOLDER, IMAP_HOST, IMAP_PORT, SMTP_HOST, SMTP_PORT};
 use crate::message::{self, ChatMessage, HERMES_HEADER, HERMES_VERSION, OutgoingMessage};
+use crate::watch::{self, Backoff, WatchEvent};
 
 /// Upper bound for connecting, the TLS handshake and each SMTP command.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An authenticated IMAP session over TLS.
+type ImapSession = async_imap::Session<TlsStream<TcpStream>>;
 
 /// Operations Hermes needs from a mail carrier.
 #[allow(async_fn_in_trait)]
@@ -31,6 +37,12 @@ pub trait Transport {
     async fn send(&self, message: &OutgoingMessage) -> Result<()>;
     /// Returns up to `limit` of the most recent chat messages, oldest first.
     async fn recent(&self, limit: usize) -> Result<Vec<ChatMessage>>;
+    /// Reports new chat messages to `on_event` as they arrive, reconnecting
+    /// after dropped connections, until Ctrl+C is pressed.
+    ///
+    /// Returns an error only for failures that retrying cannot fix, such as
+    /// a rejected login.
+    async fn watch(&self, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()>;
 }
 
 /// Gmail over IMAP and SMTP, signed in with an app password.
@@ -39,9 +51,106 @@ pub struct GmailTransport {
     password: String,
 }
 
+/// Why an IMAP session could not be opened.
+enum OpenError {
+    /// The server refused the login; retrying with the same password cannot help.
+    Rejected(anyhow::Error),
+    /// Connecting, the TLS handshake or the exchange failed; worth retrying.
+    Network(anyhow::Error),
+}
+
+impl From<OpenError> for anyhow::Error {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::Rejected(error) | OpenError::Network(error) => error,
+        }
+    }
+}
+
 impl GmailTransport {
     pub fn new(account: &str, password: String) -> Self {
         Self { account: account.to_owned(), password }
+    }
+
+    /// Connects to the IMAP server over TLS and logs in.
+    async fn open_session(&self) -> std::result::Result<ImapSession, OpenError> {
+        let network = OpenError::Network;
+        let tcp = timeout(NETWORK_TIMEOUT, TcpStream::connect((IMAP_HOST, IMAP_PORT)))
+            .await
+            .context("timed out connecting to the IMAP server")
+            .map_err(network)?
+            .context("could not connect to the IMAP server")
+            .map_err(network)?;
+        let server_name = ServerName::try_from(IMAP_HOST).map_err(|error| network(error.into()))?;
+        let tls = timeout(NETWORK_TIMEOUT, tls_connector().map_err(network)?.connect(server_name, tcp))
+            .await
+            .context("timed out during the IMAP TLS handshake")
+            .map_err(network)?
+            .context("IMAP TLS handshake failed")
+            .map_err(network)?;
+
+        let mut client = async_imap::Client::new(tls);
+        client
+            .read_response()
+            .await
+            .context("could not read the IMAP greeting")
+            .map_err(network)?
+            .ok_or_else(|| network(anyhow!("the IMAP server closed the connection before its greeting")))?;
+        client.login(&self.account, &self.password).await.map_err(|(error, _)| match error {
+            async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => OpenError::Rejected(
+                anyhow!(error).context("IMAP login failed; check the app password and that IMAP is on in Gmail"),
+            ),
+            other => OpenError::Network(anyhow!(other).context("IMAP login failed")),
+        })
+    }
+
+    /// Keeps one session in IDLE and reports new messages until the
+    /// connection fails. It returns only with an error.
+    async fn watch_session(
+        &self,
+        mut session: ImapSession,
+        last_seen: &mut Option<u32>,
+        backoff: &mut Backoff,
+        on_event: &mut dyn FnMut(WatchEvent<'_>),
+    ) -> Result<Infallible> {
+        let folder = open_folder(&mut session).await?;
+        backoff.reset();
+        on_event(WatchEvent::Connected { folder });
+
+        // The first connection starts after the newest existing chat mail;
+        // after a reconnect, messages that arrived meanwhile are caught up.
+        let mut after = match *last_seen {
+            Some(uid) => uid,
+            None => {
+                let existing = search_uids(&mut session, &format!("HEADER {HERMES_HEADER} {HERMES_VERSION}")).await?;
+                existing.last().copied().unwrap_or(0)
+            }
+        };
+        *last_seen = Some(after);
+
+        loop {
+            let found = search_uids(&mut session, &watch::search_query(after)).await?;
+            let uids = watch::new_uids(found, after);
+            for (_, message) in fetch_messages(&mut session, &uids).await? {
+                on_event(WatchEvent::Message(&message));
+            }
+            if let Some(&newest) = uids.last() {
+                after = newest;
+                *last_seen = Some(after);
+            }
+
+            // Status updates queued while not idling are not needed: the next
+            // search covers them.
+            while session.unsolicited_responses.try_recv().is_ok() {}
+
+            let mut idle = session.idle();
+            idle.init().await.context("could not start IMAP IDLE")?;
+            {
+                let (wait, _stop) = idle.wait_with_timeout(watch::IDLE_REFRESH);
+                wait.await.context("the IMAP connection failed while idle")?;
+            }
+            session = idle.done().await.context("could not end IMAP IDLE")?;
+        }
     }
 }
 
@@ -62,6 +171,48 @@ fn tls_connector() -> Result<TlsConnector> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+/// Opens the Hermes folder read-only, or the inbox if the Hermes label does
+/// not exist yet, and returns the name of the folder opened.
+///
+/// EXAMINE opens a folder read-only, so reading never marks mail as read.
+async fn open_folder(session: &mut ImapSession) -> Result<&'static str> {
+    if session.examine(HERMES_FOLDER).await.is_ok() {
+        return Ok(HERMES_FOLDER);
+    }
+    session.examine(FALLBACK_FOLDER).await.context("could not open the inbox")?;
+    Ok(FALLBACK_FOLDER)
+}
+
+/// Runs a UID SEARCH and returns the matching UIDs, oldest first.
+async fn search_uids(session: &mut ImapSession, query: &str) -> Result<Vec<u32>> {
+    let found = session.uid_search(query).await.context("IMAP search failed")?;
+    let mut uids: Vec<u32> = found.into_iter().collect();
+    uids.sort_unstable();
+    Ok(uids)
+}
+
+/// Fetches the given UIDs without marking them read and returns the chat
+/// mails among them with their UIDs, oldest first.
+async fn fetch_messages(session: &mut ImapSession, uids: &[u32]) -> Result<Vec<(u32, ChatMessage)>> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let uid_set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let fetched: Vec<_> = session
+        .uid_fetch(uid_set, "BODY.PEEK[]")
+        .await
+        .context("IMAP fetch failed")?
+        .try_collect()
+        .await
+        .context("IMAP fetch failed")?;
+    let mut messages: Vec<(u32, ChatMessage)> = fetched
+        .iter()
+        .filter_map(|fetch| Some((fetch.uid.unwrap_or_default(), message::parse(fetch.body()?)?)))
+        .collect();
+    messages.sort_by_key(|(uid, _)| *uid);
+    Ok(messages)
 }
 
 impl Transport for GmailTransport {
@@ -87,60 +238,44 @@ impl Transport for GmailTransport {
     }
 
     async fn recent(&self, limit: usize) -> Result<Vec<ChatMessage>> {
-        let tcp = timeout(NETWORK_TIMEOUT, TcpStream::connect((IMAP_HOST, IMAP_PORT)))
-            .await
-            .context("timed out connecting to the IMAP server")?
-            .context("could not connect to the IMAP server")?;
-        let server_name = ServerName::try_from(IMAP_HOST)?;
-        let tls = timeout(NETWORK_TIMEOUT, tls_connector()?.connect(server_name, tcp))
-            .await
-            .context("timed out during the IMAP TLS handshake")?
-            .context("IMAP TLS handshake failed")?;
-
-        let mut client = async_imap::Client::new(tls);
-        client
-            .read_response()
-            .await?
-            .ok_or_else(|| anyhow!("the IMAP server closed the connection before its greeting"))?;
-        let mut session = client
-            .login(&self.account, &self.password)
-            .await
-            .map_err(|(error, _)| error)
-            .context("IMAP login failed; check the app password and that IMAP is on in Gmail")?;
-
-        // EXAMINE opens the folder read-only, so listing never marks mail as read.
-        if session.examine(HERMES_FOLDER).await.is_err() {
-            session.examine(FALLBACK_FOLDER).await.context("could not open the inbox")?;
-        }
-
-        let found = session
-            .uid_search(format!("HEADER {HERMES_HEADER} {HERMES_VERSION}"))
-            .await
-            .context("IMAP search failed")?;
-        let mut uids: Vec<u32> = found.into_iter().collect();
-        uids.sort_unstable();
+        let mut session = self.open_session().await?;
+        open_folder(&mut session).await?;
+        let uids = search_uids(&mut session, &format!("HEADER {HERMES_HEADER} {HERMES_VERSION}")).await?;
         let wanted = &uids[uids.len().saturating_sub(limit)..];
-
-        let mut messages = Vec::with_capacity(wanted.len());
-        if !wanted.is_empty() {
-            let uid_set = wanted.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-            let fetched: Vec<_> = session
-                .uid_fetch(uid_set, "BODY.PEEK[]")
-                .await
-                .context("IMAP fetch failed")?
-                .try_collect()
-                .await
-                .context("IMAP fetch failed")?;
-            for fetch in &fetched {
-                if let Some(parsed) = fetch.body().and_then(message::parse) {
-                    messages.push((fetch.uid.unwrap_or_default(), parsed));
-                }
-            }
-        }
+        let messages = fetch_messages(&mut session, wanted).await?;
         // Logging out is a courtesy; a failure here does not affect the result.
         let _ = session.logout().await;
-
-        messages.sort_by_key(|(uid, _)| *uid);
         Ok(messages.into_iter().map(|(_, message)| message).collect())
+    }
+
+    async fn watch(&self, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+        let mut backoff = Backoff::new();
+        let mut last_seen: Option<u32> = None;
+
+        loop {
+            // Ctrl+C drops the session future, which closes the connection;
+            // nothing is left half-written because watching is read-only.
+            let error = tokio::select! {
+                _ = &mut ctrl_c => return Ok(()),
+                opened = self.open_session() => match opened {
+                    Err(OpenError::Rejected(error)) => return Err(error),
+                    Err(OpenError::Network(error)) => error,
+                    Ok(session) => tokio::select! {
+                        _ = &mut ctrl_c => return Ok(()),
+                        ended = self.watch_session(session, &mut last_seen, &mut backoff, on_event) => match ended {
+                            Err(error) => error,
+                        },
+                    },
+                },
+            };
+            let retry_in = backoff.next_delay();
+            on_event(WatchEvent::Disconnected { error: format!("{error:#}"), retry_in });
+            tokio::select! {
+                _ = &mut ctrl_c => return Ok(()),
+                _ = tokio::time::sleep(retry_in) => {}
+            }
+        }
     }
 }

@@ -7,6 +7,8 @@
 //! - `hermes send <recipients> <message...>` (alias `s`) sends one chat
 //!   message over SMTP to friends, groups or addresses,
 //! - `hermes inbox` (alias `i`) lists recent chat messages over IMAP,
+//! - `hermes watch` (alias `w`) stays open and prints new messages from
+//!   friends as they arrive, using IMAP IDLE,
 //! - `hermes add`, `hermes friends` and `hermes group` manage friends and groups,
 //! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
 //!   or an address's saved app password and default-account setting.
@@ -18,6 +20,7 @@ mod message;
 mod secrets;
 mod transport;
 mod view;
+mod watch;
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -66,6 +69,7 @@ fn run(cli: Cli) -> Result<()> {
             runtime()?.block_on(send(&account, &settings, to, &Command::message_text(message)))
         }
         Command::Inbox { limit } => runtime()?.block_on(inbox(&account, &settings, *limit)),
+        Command::Watch { quiet, all } => runtime()?.block_on(watch(&account, &settings, !*quiet, *all)),
         Command::Remove { .. } | Command::Add { .. } | Command::Group { .. } | Command::Friends => {
             unreachable!("handled above")
         }
@@ -241,6 +245,40 @@ async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     for message in &messages {
         println!("{}", view::inbox_line(message, settings, account));
     }
+    Ok(())
+}
+
+/// Prints new chat messages as they arrive until Ctrl+C is pressed.
+///
+/// Only messages from saved friends are shown unless `show_all` is set;
+/// `bell` rings the terminal bell after each message shown.
+async fn watch(account: &str, settings: &Settings, bell: bool, show_all: bool) -> Result<()> {
+    let password = secrets::load(&secrets::entry_for(account)?, account)?;
+    if !show_all && settings.friends.is_empty() {
+        println!("No friends saved yet, so no messages will be shown; add one with `hermes add`, or use --all.");
+    }
+    let mut connected_before = false;
+    let mut on_event = |event: watch::WatchEvent<'_>| match event {
+        watch::WatchEvent::Connected { folder } => {
+            if connected_before {
+                println!("Reconnected.");
+            } else {
+                let who = if show_all { "anyone" } else { "your friends" };
+                println!("Watching {folder} for new messages from {who}. Press Ctrl+C to stop.");
+                connected_before = true;
+            }
+        }
+        watch::WatchEvent::Message(message) => {
+            if watch::should_show(message, settings, show_all) {
+                println!("{}", watch::notification(&view::inbox_line(message, settings, account), bell));
+            }
+        }
+        watch::WatchEvent::Disconnected { error, retry_in } => {
+            eprintln!("Connection lost: {}. Reconnecting in {} s.", view::clean(&error), retry_in.as_secs());
+        }
+    };
+    GmailTransport::new(account, password).watch(&mut on_event).await?;
+    println!("Stopped watching.");
     Ok(())
 }
 
