@@ -1,7 +1,7 @@
 //! Fixed connection settings, address helpers and the saved default account.
 //!
-//! Phase 1 targets Gmail only. Both servers use implicit TLS from the first
-//! byte, as documented in Google's IMAP/SMTP setup guide.
+//! Hermes currently supports Gmail only. Both Gmail servers use implicit TLS
+//! from the first byte, as documented in Google's IMAP/SMTP setup guide.
 //!
 //! The only setting stored on disk is the default account address, in
 //! `hermes/config.toml` under the user's configuration folder. The app

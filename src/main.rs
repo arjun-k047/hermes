@@ -1,6 +1,6 @@
 //! Hermes: one-to-one terminal chat carried over ordinary email.
 //!
-//! Phase 1 provides three commands:
+//! The command-line interface provides three commands:
 //! - `hermes setup <address>` stores the Gmail app password in the OS keyring
 //!   and remembers the address as the default account,
 //! - `hermes send <to> <message...>` (alias `s`) sends one chat message over SMTP,
@@ -70,6 +70,7 @@ fn setup(account: &str, config_path: Option<&std::path::Path>) -> Result<()> {
     Ok(())
 }
 
+/// Sends `body` from `account` to the `+hermes` form of `to`.
 async fn send(account: &str, to: &str, body: &str) -> Result<()> {
     let recipient = config::plus_address(to)?;
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
@@ -86,6 +87,7 @@ async fn send(account: &str, to: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
+/// Prints up to `limit` of the most recent chat messages for `account`, oldest first.
 async fn inbox(account: &str, limit: usize) -> Result<()> {
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
     let messages = GmailTransport::new(account, password).recent(limit).await?;
@@ -99,6 +101,7 @@ async fn inbox(account: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 
+/// Returns the current time as a Unix timestamp in seconds, or 0 if the clock is before 1970.
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

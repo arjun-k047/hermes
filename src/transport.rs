@@ -47,10 +47,11 @@ impl GmailTransport {
 
 /// Builds a rustls connector that trusts the bundled Mozilla root certificates.
 ///
-/// The *ring* provider is used deliberately: it builds with only a C compiler,
-/// which keeps the Windows GNU build free of CMake and NASM, and lettre's SMTP
-/// TLS uses the same provider. rustls 0.23.48 deprecates it because it lacks
-/// post-quantum key exchange; switching to aws-lc-rs is a later decision.
+/// The *ring* provider needs only a C compiler to build, so the Windows GNU
+/// target needs neither CMake nor NASM, and lettre's SMTP TLS uses the same
+/// provider. rustls 0.23.48 marks it deprecated because it offers no
+/// post-quantum key exchange; the aws-lc-rs provider adds that at the cost of
+/// those extra build tools.
 #[allow(deprecated)]
 fn tls_connector() -> Result<TlsConnector> {
     let mut roots = RootCertStore::empty();

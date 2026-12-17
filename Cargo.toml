@@ -2,7 +2,7 @@
 name = "hermes"
 version = "0.1.0"
 edition = "2024"
-description = "One-to-one terminal chat carried over ordinary email (phase 1: CLI send and inbox)."
+description = "One-to-one terminal chat carried over ordinary email."
 publish = false
 
 # Versions are pinned exactly so a rebuild resolves the same dependency tree.
