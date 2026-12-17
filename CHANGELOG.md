@@ -6,6 +6,28 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Hermes on Firebase. `hermes setup --firebase` creates a Hermes account (or
+  signs in to one) with a Hermes password, verifies the address with an email
+  link, and keeps only a refresh token in the system keyring. A Gmail app
+  password is no longer needed.
+- Messages to friends who use Hermes on Firebase go into their inbox in a
+  Firebase Realtime Database over HTTPS; the chat window streams your own
+  inbox, so they appear within a second or two. Friends who do not use it yet
+  get the message by Gmail when Gmail is set up; otherwise Hermes names who
+  could not be reached.
+- Security rules (`firebase/database.rules.json`) let only the owner read an
+  inbox and accept messages into it only from people the owner has accepted,
+  except invitations, which arrive as chat requests. `hermes add`,
+  `hermes accept` and the chat window record the people you accept.
+- `hermes inbox` and `hermes requests` combine Firebase and Gmail in time
+  order; the chat window watches both. `hermes remove <address>` also deletes
+  the Hermes sign-in.
+- A `[firebase]` section in the settings file; builds can carry the
+  project's Web API key and database URL (`HERMES_FIREBASE_API_KEY`,
+  `HERMES_FIREBASE_DATABASE_URL` at build time).
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

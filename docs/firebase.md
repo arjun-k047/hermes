@@ -1,9 +1,11 @@
 # Firebase backend design
 
-Status: design and offline groundwork, December 2026. The pure parts are in
-`src/firebase.rs` and the security rules in `firebase/database.rules.json`;
-the HTTP client, sign-in and the command changes follow once the Firebase
-project exists. Nothing here has run against Firebase yet.
+Status, December 2026: built, not yet released. Requests, replies and the
+event stream are read and written in `src/firebase.rs`, sent over HTTPS by
+`src/cloud.rs`, and routed between Firebase and Gmail by `src/carrier.rs`.
+The security rules are in `firebase/database.rules.json`. Checked against the
+live project: sign-in errors and a locked database for anonymous reads.
+Sign-up, verification and a chat between two accounts are still to be run.
 
 ## Why
 
