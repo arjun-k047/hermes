@@ -25,6 +25,7 @@ mod contacts;
 mod invite;
 mod message;
 mod secrets;
+mod style;
 mod transport;
 mod view;
 mod watch;
@@ -39,6 +40,7 @@ use clap::Parser;
 use crate::cli::{Cli, Command};
 use crate::config::Settings;
 use crate::message::OutgoingMessage;
+use crate::style::Style;
 use crate::transport::{GmailTransport, Transport};
 
 fn main() {
@@ -426,8 +428,9 @@ async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     if messages.is_empty() {
         println!("No Hermes messages yet.");
     }
+    let style = Style::detect();
     for message in &messages {
-        println!("{}", view::inbox_line(message, settings, account));
+        println!("{}", view::inbox_line_styled(message, settings, account, style));
     }
     match pending.len() {
         0 => {}
@@ -475,30 +478,30 @@ async fn watch(
     // use the name it carried.
     let requests: RefCell<Vec<invite::Request>> = RefCell::new(Vec::new());
 
+    let style = Style::detect();
     let interactive = std::io::stdin().is_terminal();
     let (lines_tx, mut lines_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let console = if interactive {
-        let console = console::start_input(lines_tx);
-        console.line("Type `<nickname> <message>` to send; /help lists the commands.");
-        console
-    } else {
-        console::Console::plain()
-    };
+    let console = if interactive { console::start_input(lines_tx) } else { console::Console::plain() };
+    console.line(&style.heading("HERMES"));
+    if interactive {
+        console.line(&style.muted("Type `<nickname> <message>` to send; /help lists the commands."));
+    }
     let mut connected_before = false;
     let mut on_event = |event: watch::WatchEvent<'_>| match event {
         watch::WatchEvent::Connected { folder } => {
             if connected_before {
-                console.line("Reconnected.");
+                console.line(&style.muted("Reconnected."));
             } else {
                 let stop = if interactive { "/quit or Ctrl+C" } else { "Ctrl+C" };
-                console.line(&format!("Watching {folder} for new messages from your friends. {stop} stops."));
+                console.line(&style.muted(&format!("Watching {folder} for new messages from your friends. {stop} stops.")));
                 connected_before = true;
             }
         }
         watch::WatchEvent::Message(message) => {
             let settings = settings.borrow();
             if watch::should_show(message, &settings, account) {
-                console.line(&watch::notification(&view::inbox_line(message, &settings, account), bell));
+                let line = view::inbox_line_styled(message, &settings, account, style);
+                console.line(&watch::notification(&line, bell));
             } else if let Some(request) =
                 invite::pending_requests(std::slice::from_ref(message), &settings, account).pop()
             {
@@ -525,27 +528,42 @@ async fn watch(
     // Rebuilt before every search, so a friend added with /add is searched for
     // (including their replies from a mail app) without reconnecting.
     let criteria = || watch::chat_criteria(&contacts::friend_addresses(&settings.borrow()));
+    let window = Window {
+        transport: &transport,
+        account,
+        settings: &settings,
+        requests: &requests,
+        path,
+        console: &console,
+        style,
+    };
     tokio::select! {
         watched = transport.watch(&criteria, &mut on_event) => watched?,
-        chatted = chat_input(&transport, account, &settings, &requests, path, &console, &mut lines_rx), if interactive => chatted,
+        chatted = chat_input(&window, &mut lines_rx), if interactive => chatted,
     }
-    console.line("Stopped watching.");
+    console.line(&style.muted("Stopped watching."));
     Ok(())
+}
+
+/// What the typed-line handler of the watch window works with.
+struct Window<'a> {
+    transport: &'a GmailTransport,
+    account: &'a str,
+    /// Shared with the watcher; see [`watch`] for how the borrows are kept apart.
+    settings: &'a RefCell<Settings>,
+    /// Chat requests shown in this window.
+    requests: &'a RefCell<Vec<invite::Request>>,
+    path: Option<&'a Path>,
+    console: &'a console::Console,
+    style: Style,
 }
 
 /// Handles lines typed into the watch window until `/quit` or end of input.
 ///
 /// Problems with a single line, such as an unknown nickname, an invalid
 /// friend or a failed send, are printed and do not stop the window.
-async fn chat_input(
-    transport: &GmailTransport,
-    account: &str,
-    settings: &RefCell<Settings>,
-    requests: &RefCell<Vec<invite::Request>>,
-    path: Option<&Path>,
-    console: &console::Console,
-    lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-) {
+async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let Window { transport, account, settings, requests, path, console, style } = *window;
     let mut target: Option<String> = None;
     while let Some(line) = lines.recv().await {
         match chat::parse_line(&line, target.as_deref()) {
@@ -575,7 +593,7 @@ async fn chat_input(
                     }
                 }
                 if new_address {
-                    send_notice(transport, account, settings, &address, message::Kind::Invite, console).await;
+                    send_notice(window, &address, message::Kind::Invite).await;
                 }
             }
             chat::Input::Accept { address, nickname } => {
@@ -600,7 +618,7 @@ async fn chat_input(
                     }
                 }
                 requests.borrow_mut().retain(|request| request.address != sender);
-                send_notice(transport, account, settings, &address, message::Kind::Accept, console).await;
+                send_notice(window, &address, message::Kind::Accept).await;
             }
             chat::Input::Ignore(address) => match save_ignored(&mut settings.borrow_mut(), &address, path) {
                 Ok(line) => {
@@ -637,7 +655,8 @@ async fn chat_input(
                         let date = mail_parser::DateTime::from_timestamp(outgoing.date).to_rfc3339();
                         let settings = settings.borrow();
                         let group = recipients.group.as_deref();
-                        console.line(&view::sent_line(&settings, &recipients.addresses, group, &body, &date));
+                        let addresses = &recipients.addresses;
+                        console.line(&view::sent_line_styled(&settings, addresses, group, &body, &date, style));
                     }
                     Err(error) => console.error(&format!("error: {error:#}")),
                 }
@@ -650,14 +669,8 @@ async fn chat_input(
 /// Sends an invitation or acceptance to `address` from the watch window and
 /// reports the outcome there. The settings are borrowed only to build the
 /// mail, not while it is sent.
-async fn send_notice(
-    transport: &GmailTransport,
-    account: &str,
-    settings: &RefCell<Settings>,
-    address: &str,
-    kind: message::Kind,
-    console: &console::Console,
-) {
+async fn send_notice(window: &Window<'_>, address: &str, kind: message::Kind) {
+    let Window { transport, account, settings, console, .. } = *window;
     let outgoing = match notice(account, &settings.borrow(), address, kind) {
         Ok(outgoing) => outgoing,
         Err(error) => return console.error(&format!("error: {error:#}")),

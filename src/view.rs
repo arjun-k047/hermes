@@ -1,12 +1,15 @@
-//! Plain-text rendering of chat messages for the terminal.
+//! Rendering of chat messages for the terminal.
 //!
 //! Names and message text come from other people's mail, so everything is
 //! passed through [`clean`] before printing: control characters, including
-//! the escape sequences a terminal would act on, are removed.
+//! the escape sequences a terminal would act on, are removed. Colour is added
+//! afterwards by the `_styled` functions, using [`Style`]; the plain
+//! functions give the same text without colour.
 
 use crate::config::{Settings, base_address};
 use crate::contacts::nickname_for;
 use crate::message::{ChatMessage, Kind};
+use crate::style::Style;
 
 /// Removes control characters from `text`, keeping line breaks and tabs.
 pub fn clean(text: &str) -> String {
@@ -61,26 +64,36 @@ pub fn group_label(message: &ChatMessage, settings: &Settings, own_account: &str
 /// [`sent_line`]), so the inbox reads as a conversation in order.
 /// Invitations and acceptances are described in Hermes's own words rather
 /// than by their text, which is written for people reading them in a mail app.
+///
+/// This plain form lets tests check the text without colour sequences.
+#[cfg(test)]
 pub fn inbox_line(message: &ChatMessage, settings: &Settings, own_account: &str) -> String {
-    let date = message.date.as_deref().unwrap_or("unknown date");
+    inbox_line_styled(message, settings, own_account, Style::PLAIN)
+}
+
+/// [`inbox_line`] in colour: the date and group in muted grey, a friend's
+/// name in pink, and the user's own lines as in [`sent_line_styled`].
+pub fn inbox_line_styled(message: &ChatMessage, settings: &Settings, own_account: &str, style: Style) -> String {
+    let raw_date = message.date.as_deref().unwrap_or("unknown date");
     if base_address(&message.from) == base_address(own_account) {
         let body = match message.kind {
             Kind::Chat => message.body.as_str(),
             Kind::Invite => "(invitation)",
             Kind::Accept => "(invitation accepted)",
         };
-        return sent_line(settings, &message.to, message.group.as_deref(), body, date);
+        return sent_line_styled(settings, &message.to, message.group.as_deref(), body, raw_date, style);
     }
-    let sender = sender_label(message, settings);
+    let date = style.muted(&format!("[{raw_date}]"));
+    let sender = style.friend(&sender_label(message, settings));
     match message.kind {
         Kind::Chat => {}
-        Kind::Invite => return format!("[{date}] {sender} added you on Hermes."),
-        Kind::Accept => return format!("[{date}] {sender} accepted your invitation."),
+        Kind::Invite => return format!("{date} {sender} {}", style.muted("added you on Hermes.")),
+        Kind::Accept => return format!("{date} {sender} {}", style.muted("accepted your invitation.")),
     }
     let body = clean(&message.body);
     match group_label(message, settings, own_account) {
-        Some(group) => format!("[{date}] {sender} ({group}): {body}"),
-        None => format!("[{date}] {sender}: {body}"),
+        Some(group) => format!("{date} {sender} {}: {body}", style.muted(&format!("({group})"))),
+        None => format!("{date} {sender}: {body}"),
     }
 }
 
@@ -88,13 +101,28 @@ pub fn inbox_line(message: &ChatMessage, settings: &Settings, own_account: &str)
 /// date, the user's nickname (or "you"), the recipients, then the text.
 ///
 /// Recipients are shown as the group name for a named group, otherwise by
-/// friend nickname or plain address.
+/// friend nickname or plain address. Like [`inbox_line`], this plain form
+/// is for tests.
+#[cfg(test)]
 pub fn sent_line(
     settings: &Settings,
     recipients: &[String],
     group: Option<&str>,
     body: &str,
     date: &str,
+) -> String {
+    sent_line_styled(settings, recipients, group, body, date, Style::PLAIN)
+}
+
+/// [`sent_line`] in colour: the date in muted grey, the user's own name in
+/// green and the recipients in pink.
+pub fn sent_line_styled(
+    settings: &Settings,
+    recipients: &[String],
+    group: Option<&str>,
+    body: &str,
+    date: &str,
+    style: Style,
 ) -> String {
     let sender = settings.name.as_deref().map_or_else(|| "you".to_owned(), clean);
     let target = match group {
@@ -107,7 +135,13 @@ pub fn sent_line(
             .collect::<Vec<_>>()
             .join(", "),
     };
-    format!("[{date}] {sender} → {target}: {}", clean(body))
+    format!(
+        "{} {} → {}: {}",
+        style.muted(&format!("[{date}]")),
+        style.own(&sender),
+        style.friend(&target),
+        clean(body)
+    )
 }
 
 /// Lists the user's own nickname, friends and groups for `hermes friends`.
@@ -194,6 +228,35 @@ mod tests {
             inbox_line(&sent, &settings(), "alice@example.com"),
             "[2026-12-17T10:00:00Z] you → bob: (invitation accepted)"
         );
+    }
+
+    #[test]
+    fn coloured_lines_paint_names_and_dates_but_not_the_text() {
+        let incoming = message("bob@example.com", Some("Bob"), &["alice+hermes@example.com"], None);
+        assert_eq!(
+            inbox_line_styled(&incoming, &settings(), "alice@example.com", Style::COLOUR),
+            format!(
+                "{} {}: hello",
+                Style::COLOUR.muted("[2026-12-17T10:00:00Z]"),
+                Style::COLOUR.friend("Bob")
+            )
+        );
+        let mut settings = settings();
+        settings.name = Some("Alice".into());
+        let sent = sent_line_styled(&settings, &["bob+hermes@example.com".to_owned()], None, "hi", "T", Style::COLOUR);
+        assert_eq!(
+            sent,
+            format!("{} {} → {}: hi", Style::COLOUR.muted("[T]"), Style::COLOUR.own("Alice"), Style::COLOUR.friend("bob"))
+        );
+    }
+
+    #[test]
+    fn colour_is_added_after_cleaning() {
+        let mut hostile = message("bob@example.com", Some("B[2Job"), &["alice+hermes@example.com"], None);
+        hostile.body = "hi]0;title".into();
+        let line = inbox_line_styled(&hostile, &settings(), "alice@example.com", Style::COLOUR);
+        assert_eq!(line.matches('').count(), 4, "only the two colour pairs remain: {line:?}");
+        assert!(!line.contains(''));
     }
 
     #[test]

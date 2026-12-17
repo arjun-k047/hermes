@@ -6,6 +6,17 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Colour in `hermes watch` and `hermes inbox`, from the Hermes palette: a
+  bold green `HERMES` heading when the window opens, your own name in soft
+  green (#8FCB9B), friends' names in soft pink (#E8A3C0), and dates, groups,
+  events and hints in muted grey (#8B8F98). Message text keeps the
+  terminal's colour. On Windows the console's ANSI support is switched on
+  when needed, so colour works in cmd and PowerShell as well as Windows
+  Terminal. Output that is not a terminal stays plain, and setting
+  `NO_COLOR` turns colour off.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
