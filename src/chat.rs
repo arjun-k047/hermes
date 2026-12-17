@@ -6,8 +6,9 @@
 //! by the text. After `/to <recipients>` sets a default recipient, whole lines
 //! go there; a line starting with `@recipients` still sends elsewhere once.
 //! Recipients are resolved later, with the same rules as `hermes send`.
-//! `/add` and `/friends` do what `hermes add` and `hermes friends` do,
-//! without leaving the window.
+//! `/add`, `/group` and `/friends` do what `hermes add`, `hermes group` and
+//! `hermes friends` do, without leaving the window. A group name works as a
+//! recipient anywhere a nickname does.
 
 /// What a typed line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub enum Input {
     AddFriend { nickname: String, address: String },
     /// List saved friends and groups, as `hermes friends` does.
     ListFriends,
+    /// Create or replace a named group, as `hermes group` does.
+    SetGroup { name: String, members: String },
     /// Send `body` to the recipients in `to`.
     Send { to: String, body: String },
     /// The line could not be used; the text explains why.
@@ -76,6 +79,12 @@ fn parse_command(command: &str) -> Input {
             _ => Input::Problem("use /add <nickname> <address>, for example /add joel joel@example.com".to_owned()),
         },
         "friends" => Input::ListFriends,
+        "group" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [name, members] => Input::SetGroup { name: (*name).to_owned(), members: (*members).to_owned() },
+            _ => Input::Problem(
+                "use /group <name> <nick1,nick2> with no spaces in the list, for example /group gang joel,bob".to_owned(),
+            ),
+        },
         _ => Input::Problem(format!("unknown command /{name}; type /help for the list")),
     }
 }
@@ -95,6 +104,7 @@ pub fn help_lines() -> Vec<&'static str> {
         "  /to <recipients>         send later lines there without naming them; /to alone clears it",
         "  @<recipients> <message>  send to someone else once while /to is set",
         "  /add <nickname> <address>  save a friend; they count for incoming messages and as a recipient right away",
+        "  /group <name> <nick1,nick2>  create or replace a group; `<name> <message>` then sends one mail to all",
         "  /friends                 list your friends and groups",
         "  /help                    show this help",
         "  /quit                    stop watching (Ctrl+C also works)",
@@ -183,6 +193,29 @@ mod tests {
     }
 
     #[test]
+    fn group_takes_a_name_and_a_member_list() {
+        assert_eq!(
+            parse_line("/group gang joel,bob", None),
+            Input::SetGroup { name: "gang".into(), members: "joel,bob".into() }
+        );
+        assert_eq!(
+            parse_line("/GROUP Gang  joel,bob ", Some("joel")),
+            Input::SetGroup { name: "Gang".into(), members: "joel,bob".into() }
+        );
+        for wrong in ["/group", "/group gang", "/group gang joel, bob"] {
+            let Input::Problem(message) = parse_line(wrong, None) else { panic!("{wrong:?} should be a problem") };
+            assert!(message.contains("/group <name> <nick1,nick2>"), "unexpected message: {message}");
+        }
+    }
+
+    #[test]
+    fn group_names_work_as_recipients() {
+        assert_eq!(parse_line("gang movie tonight?", None), send("gang", "movie tonight?"));
+        assert_eq!(parse_line("/to gang", None), Input::SetTarget("gang".into()));
+        assert_eq!(parse_line("@gang see you", Some("joel")), send("gang", "see you"));
+    }
+
+    #[test]
     fn friends_lists_saved_friends() {
         assert_eq!(parse_line("/friends", None), Input::ListFriends);
         assert_eq!(parse_line("/Friends", Some("gang")), Input::ListFriends);
@@ -191,7 +224,7 @@ mod tests {
     #[test]
     fn help_mentions_every_command() {
         let help = help_lines().join("\n");
-        for needle in ["/to", "/add", "/friends", "/help", "/quit", "@", "Ctrl+C"] {
+        for needle in ["/to", "/add", "/group", "/friends", "/help", "/quit", "@", "Ctrl+C"] {
             assert!(help.contains(needle), "help should mention {needle}");
         }
     }

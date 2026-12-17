@@ -108,14 +108,25 @@ fn save_friend(settings: &mut Settings, nickname: &str, address: &str, path: Opt
     Ok(format!("{verb} friend {nickname} ({}).", address.trim()))
 }
 
-/// Saves a named group and reports its members.
+/// Saves a named group for `hermes group`.
 fn group(name: &str, members: &str, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
-    let updated = contacts::set_group(settings, name, members)?;
-    save(settings, path)?;
+    println!("{}", save_group(settings, name, members, path)?);
+    Ok(())
+}
+
+/// Creates or replaces a named group, writes the settings file, and returns
+/// the line to show. Shared by `hermes group` and the watch window's `/group`.
+///
+/// Like [`save_friend`], the change is written to disk before `settings` is
+/// updated, so if saving fails the in-memory settings stay as they were.
+fn save_group(settings: &mut Settings, name: &str, members: &str, path: Option<&Path>) -> Result<String> {
+    let mut updated_settings = settings.clone();
+    let updated = contacts::set_group(&mut updated_settings, name, members)?;
+    save(&updated_settings, path)?;
+    *settings = updated_settings;
     let name = contacts::validate_nickname(name)?;
     let verb = if updated { "Updated" } else { "Saved" };
-    println!("{verb} group {name}: {}.", settings.groups[&name].join(", "));
-    Ok(())
+    Ok(format!("{verb} group {name}: {}.", settings.groups[&name].join(", ")))
 }
 
 /// Removes a friend or group by name, or an account's saved app password and
@@ -378,6 +389,12 @@ async fn chat_input(
                     Err(error) => eprintln!("error: {error:#}"),
                 }
             }
+            chat::Input::SetGroup { name, members } => {
+                match save_group(&mut settings.borrow_mut(), &name, &members, path) {
+                    Ok(line) => println!("{line}"),
+                    Err(error) => eprintln!("error: {error:#}"),
+                }
+            }
             chat::Input::ListFriends => {
                 view::friends_listing(&settings.borrow()).iter().for_each(|line| println!("{line}"));
             }
@@ -421,10 +438,10 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{removal_summary, save_friend};
+    use super::{outgoing_message, removal_summary, save_friend, save_group};
     use crate::config::Settings;
-    use crate::message::ChatMessage;
-    use crate::{contacts, watch};
+    use crate::message::{self, ChatMessage};
+    use crate::{chat, contacts, view, watch};
 
     /// Returns a settings-file path inside a fresh temporary folder.
     fn temp_config(name: &str) -> std::path::PathBuf {
@@ -479,6 +496,70 @@ mod tests {
         assert!(save_friend(&mut settings, "two words", "joel@example.com", Some(&path)).is_err());
         assert_eq!(settings, Settings::default());
         assert!(!path.exists());
+    }
+
+    /// Settings with friends joel and bob, saved to `path`.
+    fn two_friends(path: &std::path::Path) -> Settings {
+        let mut settings = Settings::default();
+        save_friend(&mut settings, "joel", "joel@example.com", Some(path)).unwrap();
+        save_friend(&mut settings, "bob", "bob@example.com", Some(path)).unwrap();
+        settings
+    }
+
+    #[test]
+    fn added_group_counts_at_once_and_is_saved() {
+        let path = temp_config("group");
+        let mut settings = two_friends(&path);
+
+        let line = save_group(&mut settings, "Gang", "joel,bob", Some(&path)).unwrap();
+        assert_eq!(line, "Saved group gang: joel, bob.");
+        let recipients = contacts::resolve_recipients(&settings, "gang").unwrap();
+        assert_eq!(recipients.group.as_deref(), Some("gang"), "send target");
+        assert_eq!(Settings::load(&path).unwrap(), settings, "written to the settings file");
+        assert!(view::friends_listing(&settings).iter().any(|line| line.contains("gang") && line.contains("joel, bob")));
+
+        let line = save_group(&mut settings, "gang", "joel", Some(&path)).unwrap();
+        assert_eq!(line, "Updated group gang: joel.");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn invalid_group_changes_nothing() {
+        let path = temp_config("group-invalid");
+        let mut settings = two_friends(&path);
+        let before = settings.clone();
+        let error = save_group(&mut settings, "gang", "joel,dave", Some(&path)).unwrap_err().to_string();
+        assert!(error.contains("dave"), "unexpected error: {error}");
+        assert!(save_group(&mut settings, "joel", "bob", Some(&path)).is_err(), "name taken by a friend");
+        assert!(save_group(&mut settings, "gang", "joel", None).is_err(), "nowhere to save");
+        assert_eq!(settings, before);
+        assert_eq!(Settings::load(&path).unwrap(), before);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn group_line_in_the_window_sends_one_mail_to_everyone() {
+        let path = temp_config("group-send");
+        let mut settings = two_friends(&path);
+        save_group(&mut settings, "gang", "joel,bob", Some(&path)).unwrap();
+
+        for (line, target) in [("gang movie tonight?", None), ("movie tonight?", Some("gang")), ("@gang movie tonight?", Some("joel"))] {
+            let chat::Input::Send { to, body } = chat::parse_line(line, target) else { panic!("{line:?} should send") };
+            let recipients = contacts::resolve_recipients(&settings, &to).unwrap();
+            let outgoing = outgoing_message("alice@example.com", &settings, &recipients, &body);
+            assert_eq!(outgoing.to, vec!["joel+hermes@example.com".to_owned(), "bob+hermes@example.com".to_owned()]);
+
+            let raw = message::build(&outgoing).unwrap();
+            assert!(String::from_utf8_lossy(&raw).contains("X-Hermes-Group: gang\r\n"), "{line:?}: group header");
+            let received = message::parse(&raw).unwrap();
+            assert_eq!(received.to, outgoing.to, "{line:?}: everyone in To");
+            assert_eq!(
+                view::inbox_line(&received, &settings, "joel@example.com"),
+                format!("[{}] alice@example.com (group gang): movie tonight?", received.date.clone().unwrap()),
+                "{line:?}: shown with the group name"
+            );
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
