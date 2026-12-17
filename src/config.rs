@@ -133,6 +133,25 @@ impl Settings {
         self.account = Some(account.to_owned());
     }
 
+    /// Forgets `account`'s nickname. If it was the default account and
+    /// exactly one other account is known here (in `names`), that one
+    /// becomes the default and is returned; otherwise there is no default.
+    pub fn forget_account(&mut self, account: &str) -> Option<String> {
+        self.names.remove(&base_address(account));
+        if !self.is_default(account) {
+            return None;
+        }
+        self.account = None;
+        self.name = None;
+        if self.names.len() != 1 {
+            return None;
+        }
+        let (other, name) = self.names.pop_first().expect("one entry");
+        self.account = Some(other.clone());
+        self.name = Some(name);
+        Some(other)
+    }
+
     /// Records `name` as the nickname of `account`: the default nickname
     /// when it is the default account, otherwise its own entry.
     pub fn set_own_name(&mut self, account: &str, name: String) {
@@ -305,6 +324,24 @@ mod tests {
         let mut first = Settings::default();
         first.make_default("bob@example.com");
         assert_eq!(first.account.as_deref(), Some("bob@example.com"));
+    }
+
+    #[test]
+    fn forgetting_the_default_promotes_the_only_other_account() {
+        let mut settings = sample_settings();
+        assert_eq!(settings.forget_account("Alice+hermes@example.com").as_deref(), Some("alice.work@example.com"));
+        assert_eq!(settings.account.as_deref(), Some("alice.work@example.com"));
+        assert_eq!(settings.name.as_deref(), Some("Alice at work"));
+        assert!(settings.names.is_empty());
+
+        let mut other = sample_settings();
+        assert_eq!(other.forget_account("alice.work@example.com"), None, "not the default");
+        assert_eq!(other.account.as_deref(), Some("alice@example.com"));
+        assert!(other.names.is_empty());
+
+        let mut alone = Settings { account: Some("bob@example.com".into()), name: Some("Bob".into()), ..Settings::default() };
+        assert_eq!(alone.forget_account("bob@example.com"), None);
+        assert_eq!((alone.account, alone.name), (None, None), "no other account to promote");
     }
 
     #[test]

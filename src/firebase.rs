@@ -61,6 +61,8 @@ pub enum AuthCall {
     SendCode,
     /// Read the account, for example to see whether the email is verified.
     Lookup,
+    /// Delete the signed-in account.
+    Delete,
 }
 
 impl FirebaseConfig {
@@ -93,6 +95,7 @@ impl FirebaseConfig {
             AuthCall::SignIn => "signInWithPassword",
             AuthCall::SendCode => "sendOobCode",
             AuthCall::Lookup => "lookup",
+            AuthCall::Delete => "delete",
         };
         format!("{AUTH_BASE}:{method}?key={}", self.api_key)
     }
@@ -106,6 +109,12 @@ impl FirebaseConfig {
     /// authenticated with `id_token`. An empty path is the database root.
     pub fn data_url(&self, path: &str, id_token: &str) -> String {
         format!("{}/{}.json?auth={id_token}", self.database_url, path.trim_matches('/'))
+    }
+
+    /// Like [`FirebaseConfig::data_url`], asking only for the keys of the
+    /// location's children (each mapped to `true`), not their contents.
+    pub fn shallow_url(&self, path: &str, id_token: &str) -> String {
+        format!("{}&shallow=true", self.data_url(path, id_token))
     }
 
     /// Like [`FirebaseConfig::data_url`], for a location whose children are
@@ -248,6 +257,8 @@ pub enum AuthError {
     TooManyAttempts,
     /// The refresh token was revoked or the account changed; sign in again.
     SignInAgain,
+    /// The sign-in is too old for this request (deleting the account); sign in again.
+    SignInTooOld,
     /// The account was disabled in the Firebase console.
     Disabled,
     /// Anything else, with Firebase's code.
@@ -271,6 +282,7 @@ impl AuthError {
             "TOO_MANY_ATTEMPTS_TRY_LATER" => AuthError::TooManyAttempts,
             "TOKEN_EXPIRED" | "INVALID_REFRESH_TOKEN" | "USER_NOT_FOUND" | "INVALID_ID_TOKEN" => AuthError::SignInAgain,
             "USER_DISABLED" => AuthError::Disabled,
+            "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" => AuthError::SignInTooOld,
             _ => AuthError::Other(code),
         }
     }
@@ -286,6 +298,7 @@ impl std::fmt::Display for AuthError {
             AuthError::TooManyAttempts => "too many attempts; wait a while and try again",
             AuthError::SignInAgain => "the saved sign-in is no longer valid; run `hermes setup --firebase` again",
             AuthError::Disabled => "this Hermes account has been disabled",
+            AuthError::SignInTooOld => "the sign-in is too old for this; sign in again with the Hermes password",
             AuthError::Other(code) => return write!(f, "Firebase Authentication refused the request ({code})"),
         };
         f.write_str(text)
@@ -530,6 +543,8 @@ mod tests {
         assert!(config.auth_url(AuthCall::SignUp).contains("accounts:signUp?key="));
         assert!(config.auth_url(AuthCall::SendCode).contains("accounts:sendOobCode?key="));
         assert!(config.auth_url(AuthCall::Lookup).contains("accounts:lookup?key="));
+        assert!(config.auth_url(AuthCall::Delete).contains("accounts:delete?key="));
+        assert!(config.shallow_url("inbox/u1", "T").ends_with("/inbox/u1.json?auth=T&shallow=true"));
         assert_eq!(config.refresh_url(), "https://securetoken.googleapis.com/v1/token?key=AIzaTestKey");
         assert_eq!(
             config.data_url("inbox/uid-bob", "TOKEN"),
@@ -730,6 +745,7 @@ mod tests {
         );
         assert_eq!(AuthError::from_reply(&reply("OPERATION_NOT_ALLOWED")), AuthError::SignInOff);
         assert_eq!(AuthError::from_reply(&reply("INVALID_REFRESH_TOKEN")), AuthError::SignInAgain);
+        assert_eq!(AuthError::from_reply(&reply("CREDENTIAL_TOO_OLD_LOGIN_AGAIN")), AuthError::SignInTooOld);
         assert_eq!(AuthError::from_reply("not json"), AuthError::Other("UNKNOWN".into()));
         assert!(AuthError::SignInAgain.to_string().contains("hermes setup --firebase"));
         assert!(AuthError::Other("QUOTA".into()).to_string().contains("QUOTA"));

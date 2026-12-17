@@ -102,6 +102,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Requests { limit } => runtime()?.block_on(requests(&account, &settings, *limit)),
+        Command::DeleteAccount { yes } => delete_account(&account, *yes, &mut settings, path),
         Command::Accept { address, name } => {
             runtime()?.block_on(accept(&account, address, name.as_deref(), &mut settings, path))
         }
@@ -560,6 +561,64 @@ fn setup_firebase(
 
     remember_account(settings, account, name, make_default, path)?;
     println!("Signed in to Hermes. {found} of your saved friends already use it; messages to them go through Hermes.");
+    Ok(())
+}
+
+/// Deletes `account`'s Hermes account on Firebase: the messages stored for
+/// it, the friends it accepted and its address entry, then the account
+/// itself, the sign-in saved here and its nickname.
+///
+/// Messages it sent stay with the people who received them. A Gmail app
+/// password saved for the address is kept; `hermes remove <address>`
+/// deletes that.
+fn delete_account(account: &str, yes: bool, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+    let carrier = Carrier::open(account, settings)?;
+    let Some(cloud) = &carrier.cloud else {
+        bail!("{account} has no Hermes sign-in on this computer, so there is no Hermes account to delete here");
+    };
+    if !yes {
+        println!(
+            "This deletes the Hermes account of {account}: its stored messages, the friends it accepted and the \
+             account itself. Messages it sent stay with the people who received them."
+        );
+        print!("Type {account} to confirm: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if config::base_address(&line) != config::base_address(account) {
+            bail!("not confirmed; nothing was deleted");
+        }
+    }
+    let rt = runtime()?;
+    let deleted = rt.block_on(cloud.delete_data())?;
+    println!("Deleted {deleted} stored messages, the accepted friends and the address entry of {account}.");
+    match rt.block_on(cloud.delete_auth_account()) {
+        Ok(()) => {}
+        Err(error) if matches!(error.downcast_ref(), Some(firebase::AuthError::SignInTooOld)) => {
+            println!("Firebase asks for the Hermes password once more before it deletes the account.");
+            let password = rpassword::prompt_password("Hermes password: ").context("could not read the password")?;
+            let tokens = rt.block_on(cloud.auth().sign_in(&config::base_address(account), &password))?;
+            rt.block_on(cloud.auth().delete_account(&tokens.id_token))?;
+        }
+        Err(error) => return Err(error.context("the data was deleted, but not the account itself")),
+    }
+    secrets::remove(&secrets::firebase_entry_for(account)?)?;
+    let promoted = settings.forget_account(account);
+    save(settings, path)?;
+    println!("Deleted the Hermes account of {account} and its sign-in on this computer.");
+    match promoted {
+        Some(other) => println!("{other} is now your default account."),
+        None if settings.account.is_none() => {
+            println!("No default account is set now; `hermes setup <address> --default` sets one.")
+        }
+        None => {}
+    }
+    if carrier.gmail.is_some() {
+        println!(
+            "The Gmail app password saved for {account} is kept; `hermes remove {account}` deletes it from this \
+             computer, and your Google Account can revoke it."
+        );
+    }
     Ok(())
 }
 

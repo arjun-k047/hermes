@@ -101,6 +101,12 @@ impl Auth {
         firebase::parse_email_verified(&self.call(AuthCall::Lookup, firebase::lookup_body(id_token)).await?)
     }
 
+    /// Deletes the account the ID token belongs to. Fails with
+    /// [`AuthError::SignInTooOld`] when the sign-in is not recent enough.
+    pub async fn delete_account(&self, id_token: &str) -> Result<()> {
+        self.call(AuthCall::Delete, firebase::lookup_body(id_token)).await.map(drop)
+    }
+
     /// Exchanges a refresh token for a new ID token.
     pub async fn refresh(&self, refresh_token: &str) -> Result<Tokens> {
         let response = self
@@ -205,6 +211,18 @@ impl Cloud {
             Some(query) => self.config.query_url(path, &token, query),
             None => self.config.data_url(path, &token),
         };
+        self.send_request(method, url, body).await
+    }
+
+    /// The keys of the children of a database location, without their contents.
+    async fn child_keys(&self, path: &str) -> Result<Vec<String>> {
+        let token = self.id_token().await?;
+        let found = self.send_request(Method::GET, self.config.shallow_url(path, &token), None).await?;
+        Ok(found.as_object().map(|children| children.keys().cloned().collect()).unwrap_or_default())
+    }
+
+    /// Sends a request to a database URL and returns the JSON reply.
+    async fn send_request(&self, method: Method, url: String, body: Option<&Value>) -> Result<Value> {
         let mut request = self.auth.http.request(method, url);
         if let Some(body) = body {
             request = request.json(body);
@@ -273,6 +291,37 @@ impl Cloud {
     pub async fn send(&self, message: &OutgoingMessage, recipient_uids: &[String]) -> Result<()> {
         let update = firebase::fan_out(&self.envelope(message, self.uid().await?), &new_push_id(), recipient_uids);
         self.request(Method::PATCH, "", None, Some(&update)).await.map(drop)
+    }
+
+    /// Deletes everything the user stored in the database: every message in
+    /// their inbox and sent folder (one by one, as the rules allow), whom they
+    /// accepted, and the entry that lets others find them. Messages they sent
+    /// stay in their recipients' inboxes. Returns how many messages were deleted.
+    pub async fn delete_data(&self) -> Result<usize> {
+        let uid = self.uid().await?;
+        let mut deleted = 0;
+        for folder in ["inbox", "sent"] {
+            for key in self.child_keys(&format!("{folder}/{uid}")).await? {
+                self.request(Method::DELETE, &format!("{folder}/{uid}/{key}"), None, None).await?;
+                deleted += 1;
+            }
+        }
+        self.request(Method::DELETE, &format!("contacts/{uid}"), None, None).await?;
+        let key = firebase::email_key(&self.account)?;
+        self.request(Method::DELETE, &format!("emailToUid/{key}"), None, None).await?;
+        Ok(deleted)
+    }
+
+    /// Deletes the Firebase account itself. Run [`Cloud::delete_data`] first:
+    /// afterwards the data can no longer be reached.
+    pub async fn delete_auth_account(&self) -> Result<()> {
+        let token = self.id_token().await?;
+        self.auth.delete_account(&token).await
+    }
+
+    /// Firebase Authentication for this client's project.
+    pub fn auth(&self) -> &Auth {
+        &self.auth
     }
 
     /// Returns up to `limit` of the newest received and sent messages, oldest first.

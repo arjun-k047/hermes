@@ -110,6 +110,15 @@ pub enum Command {
         /// Friend nicknames separated by commas, for example bob,carol.
         members: String,
     },
+    /// Delete your Hermes account on Firebase: its stored messages, the
+    /// friends it accepted, the account itself and its sign-in here. Uses the
+    /// account from --account, HERMES_ACCOUNT or the default.
+    #[command(name = "delete-account")]
+    DeleteAccount {
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Remove a friend or group by name, or an address's saved app password
     /// and its default-account setting.
     #[command(visible_alias = "rm")]
@@ -257,6 +266,14 @@ mod tests {
         assert_eq!(parse(&["hermes", "ignore", "x@example.com"]).command, Command::Ignore { address: "x@example.com".into() });
         assert!(Cli::try_parse_from(["hermes", "accept"]).is_err());
         assert!(Cli::try_parse_from(["hermes", "ignore"]).is_err());
+    }
+
+    #[test]
+    fn parses_delete_account() {
+        let cli = parse(&["hermes", "delete-account", "-a", "alice@example.com"]);
+        assert_eq!(cli.command, Command::DeleteAccount { yes: false });
+        assert_eq!(cli.resolve_account(None).unwrap(), "alice@example.com");
+        assert_eq!(parse(&["hermes", "delete-account", "--yes"]).command, Command::DeleteAccount { yes: true });
     }
 
     #[test]
