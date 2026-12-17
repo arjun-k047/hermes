@@ -42,7 +42,7 @@ hermes friends
 
 # See and answer chat requests from people you have not accepted yet
 hermes requests
-hermes accept joel@example.com
+hermes accept dave@example.com
 hermes ignore stranger@example.com
 
 # Send a message; everything after the recipients is the message, no quotes needed
@@ -92,15 +92,15 @@ Every command also accepts `--account ADDRESS` (or `-a`) to use another account;
 `hermes watch` keeps one IMAP connection open with IDLE, so the server reports new mail as soon as it arrives, and prints each new chat message in the same format as `hermes inbox`, followed by the terminal bell. At the same time it reads lines typed into the window and sends them:
 
 ```text
-joel hello there            send to a friend
-joel,bob dinner at 8?       one mail to several people
+bob hello there             send to a friend
+bob,carol dinner at 8?      one mail to several people
 gang movie tonight?         send to a named group
 /to gang                    later lines go to gang without naming it (/to alone clears)
 @bob see you there          send to someone else once while /to is set
-/add joel joel@example.com  save a friend and invite them, as `hermes add` does
-/group gang joel,bob        create or replace a group, as `hermes group` does
+/add dave dave@example.com  save a friend and invite them, as `hermes add` does
+/group gang bob,carol       create or replace a group, as `hermes group` does
 /friends                    list your friends and groups
-/accept joel@example.com    accept a chat request (a nickname may follow)
+/accept dave@example.com    accept a chat request (a nickname may follow)
 /ignore x@example.com       hide chat requests from that address
 /help                       list these commands
 /quit                       stop (Ctrl+C also works)

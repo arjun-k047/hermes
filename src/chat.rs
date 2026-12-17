@@ -81,13 +81,13 @@ fn parse_command(command: &str) -> Input {
         "to" => Input::SetTarget(rest.to_owned()),
         "add" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             [nickname, address] => Input::AddFriend { nickname: (*nickname).to_owned(), address: (*address).to_owned() },
-            _ => Input::Problem("use /add <nickname> <address>, for example /add joel joel@example.com".to_owned()),
+            _ => Input::Problem("use /add <nickname> <address>, for example /add dave dave@example.com".to_owned()),
         },
         "friends" => Input::ListFriends,
         "group" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             [name, members] => Input::SetGroup { name: (*name).to_owned(), members: (*members).to_owned() },
             _ => Input::Problem(
-                "use /group <name> <nick1,nick2> with no spaces in the list, for example /group gang joel,bob".to_owned(),
+                "use /group <name> <nick1,nick2> with no spaces in the list, for example /group gang bob,carol".to_owned(),
             ),
         },
         "accept" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -96,7 +96,7 @@ fn parse_command(command: &str) -> Input {
                 Input::Accept { address: (*address).to_owned(), nickname: Some((*nickname).to_owned()) }
             }
             _ => Input::Problem(
-                "use /accept <address> [nickname], for example /accept joel@example.com or /accept joel@example.com jo"
+                "use /accept <address> [nickname], for example /accept dave@example.com or /accept dave@example.com dave"
                     .to_owned(),
             ),
         },
@@ -119,7 +119,7 @@ fn split_recipients(text: &str) -> Option<(&str, &str)> {
 /// Lines shown for `/help`.
 pub fn help_lines() -> Vec<&'static str> {
     vec![
-        "  <recipients> <message>   send, e.g. `joel hello` or `joel,bob dinner at 8?` or `gang movie tonight?`",
+        "  <recipients> <message>   send, e.g. `bob hello` or `bob,carol dinner at 8?` or `gang movie tonight?`",
         "  /to <recipients>         send later lines there without naming them; /to alone clears it",
         "  @<recipients> <message>  send to someone else once while /to is set",
         "  /add <nickname> <address>  save a friend; they count for incoming messages and as a recipient right away",
