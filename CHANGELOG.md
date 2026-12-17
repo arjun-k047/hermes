@@ -6,6 +6,8 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
 ### Added
 
 - Hermes on Firebase. `hermes setup --firebase` creates a Hermes account (or
@@ -160,7 +162,8 @@ All notable changes to Hermes are listed here. The format follows
   app password is never written there.
 - MIT license.
 
-[Unreleased]: https://github.com/arjun-k047/hermes/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/arjun-k047/hermes/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/arjun-k047/hermes/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/arjun-k047/hermes/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/arjun-k047/hermes/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/arjun-k047/hermes/compare/v0.2.0...v0.2.1

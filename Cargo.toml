@@ -1,6 +1,6 @@
 [package]
 name = "hermes"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 edition = "2024"
 description = "Terminal chat carried over ordinary email."
 license = "MIT"
