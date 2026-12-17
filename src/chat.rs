@@ -8,7 +8,8 @@
 //! Recipients are resolved later, with the same rules as `hermes send`.
 //! `/add`, `/group` and `/friends` do what `hermes add`, `hermes group` and
 //! `hermes friends` do, without leaving the window, and `/accept` and
-//! `/ignore` answer chat requests as `hermes accept` and `hermes ignore` do.
+//! `/ignore` answer chat requests as `hermes accept` and `hermes ignore` do,
+//! and `/r <message>` answers whoever wrote the last message shown.
 //! A group name works as a recipient anywhere a nickname does.
 
 /// What a typed line asks for.
@@ -36,6 +37,8 @@ pub enum Input {
     Ignore(String),
     /// Send `body` to the recipients in `to`.
     Send { to: String, body: String },
+    /// Send `body` to whoever wrote the last message shown.
+    Reply(String),
     /// The line could not be used; the text explains why.
     Problem(String),
 }
@@ -84,6 +87,8 @@ fn parse_command(command: &str) -> Input {
             _ => Input::Problem("use /add <nickname> <address>, for example /add dave dave@example.com".to_owned()),
         },
         "friends" => Input::ListFriends,
+        "r" | "reply" if rest.is_empty() => Input::Problem("use /r <message> to answer the last message".to_owned()),
+        "r" | "reply" => Input::Reply(rest.to_owned()),
         "group" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             [name, members] => Input::SetGroup { name: (*name).to_owned(), members: (*members).to_owned() },
             _ => Input::Problem(
@@ -124,6 +129,7 @@ pub fn help_lines() -> Vec<&'static str> {
         "  @<recipients> <message>  send to someone else once while /to is set",
         "  /add <nickname> <address>  save a friend; they count for incoming messages and as a recipient right away",
         "  /group <name> <nick1,nick2>  create or replace a group; `<name> <message>` then sends one mail to all",
+        "  /r <message>             answer whoever wrote the last message (the whole group for a group message)",
         "  /friends                 list your friends and groups",
         "  /accept <address> [nickname]  accept a chat request; the sender is saved as a friend",
         "  /ignore <address>        hide chat requests from that address",
@@ -268,9 +274,18 @@ mod tests {
     }
 
     #[test]
+    fn r_answers_the_last_message() {
+        assert_eq!(parse_line("/r hell yeah", None), Input::Reply("hell yeah".into()));
+        assert_eq!(parse_line("/R  see you ", Some("gang")), Input::Reply("see you".into()));
+        assert_eq!(parse_line("/reply ok", None), Input::Reply("ok".into()));
+        let Input::Problem(message) = parse_line("/r", None) else { panic!("/r alone is a problem") };
+        assert!(message.contains("/r <message>"), "{message}");
+    }
+
+    #[test]
     fn help_mentions_every_command() {
         let help = help_lines().join("\n");
-        for needle in ["/to", "/add", "/group", "/friends", "/accept", "/ignore", "/help", "/quit", "@", "Ctrl+C"] {
+        for needle in ["/to", "/add", "/group", "/friends", "/accept", "/ignore", "/r ", "/help", "/quit", "@", "Ctrl+C"] {
             assert!(help.contains(needle), "help should mention {needle}");
         }
     }

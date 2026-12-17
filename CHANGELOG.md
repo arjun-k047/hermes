@@ -28,6 +28,9 @@ All notable changes to Hermes are listed here. The format follows
   own nickname (`[names]` in the settings file). Setting up another account
   no longer makes it the default; `hermes setup --default` does. Adding your
   own address as a friend is refused.
+- `/r <message>` in the chat window answers whoever wrote the last message
+  shown; for a group message, everyone in it. Before anyone has written, it
+  says so.
 - In the chat window, a friend can be answered by the name shown on their
   messages, not only by the nickname you saved them under. A name that could
   mean two people is refused with an explanation.

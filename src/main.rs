@@ -676,6 +676,8 @@ async fn watch(
     let requests: RefCell<Vec<invite::Request>> = RefCell::new(Vec::new());
     // Names shown on friends' messages, so a reply can use the name on screen.
     let shown_names: RefCell<contacts::ShownNames> = RefCell::new(contacts::ShownNames::default());
+    // Who `/r` answers: the people of the last message shown.
+    let reply_to: RefCell<Option<String>> = RefCell::new(None);
 
     let style = Style::detect();
     let interactive = std::io::stdin().is_terminal();
@@ -703,6 +705,7 @@ async fn watch(
                 if let Some(name) = &message.from_name {
                     shown_names.borrow_mut().record(&view::clean(name), &message.from);
                 }
+                *reply_to.borrow_mut() = Some(watch::reply_target(message, &settings, account));
                 let line = view::inbox_line_styled(message, &settings, account, style);
                 console.line(&watch::notification(&line, bell));
             } else if let Some(request) =
@@ -737,6 +740,7 @@ async fn watch(
         settings: &settings,
         requests: &requests,
         shown_names: &shown_names,
+        reply_to: &reply_to,
         path,
         console: &console,
         style,
@@ -759,6 +763,8 @@ struct Window<'a> {
     requests: &'a RefCell<Vec<invite::Request>>,
     /// Names shown on friends' messages in this window.
     shown_names: &'a RefCell<contacts::ShownNames>,
+    /// Who `/r` answers, once a message has been shown.
+    reply_to: &'a RefCell<Option<String>>,
     path: Option<&'a Path>,
     console: &'a console::Console,
     style: Style,
@@ -769,10 +775,18 @@ struct Window<'a> {
 /// Problems with a single line, such as an unknown nickname, an invalid
 /// friend or a failed send, are printed and do not stop the window.
 async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
-    let Window { carrier, account, settings, requests, shown_names, path, console, style } = *window;
+    let Window { carrier, account, settings, requests, shown_names, reply_to, path, console, style } = *window;
     let mut target: Option<String> = None;
     while let Some(line) = lines.recv().await {
-        match chat::parse_line(&line, target.as_deref()) {
+        let input = match chat::parse_line(&line, target.as_deref()) {
+            // /r is a send to the people of the last message shown.
+            chat::Input::Reply(body) => match reply_to.borrow().clone() {
+                Some(to) => chat::Input::Send { to, body },
+                None => chat::Input::Problem("Nobody has written in this window yet, so /r has no one to answer.".to_owned()),
+            },
+            input => input,
+        };
+        match input {
             chat::Input::Nothing => {}
             chat::Input::Help => console.lines(chat::help_lines()),
             chat::Input::Quit => return,
@@ -876,6 +890,7 @@ async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::Unbounde
                 }
             }
             chat::Input::Problem(message) => console.error(&message),
+            chat::Input::Reply(_) => unreachable!("turned into a send above"),
         }
     }
 }

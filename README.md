@@ -102,6 +102,7 @@ bob,carol dinner at 8?      one mail to several people
 gang movie tonight?         send to a named group
 /to gang                    later lines go to gang without naming it (/to alone clears)
 @bob see you there          send to someone else once while /to is set
+/r sounds good              answer whoever wrote the last message (a group message: the whole group)
 /add dave dave@example.com  save a friend and invite them, as `hermes add` does
 /group gang bob,carol       create or replace a group, as `hermes group` does
 /friends                    list your friends and groups

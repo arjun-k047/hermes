@@ -128,6 +128,28 @@ pub fn shown_in_inbox(message: &ChatMessage, settings: &Settings, own_account: &
     if own { message.hermes } else { nickname_for(settings, &message.from).is_some() }
 }
 
+/// The recipients `/r` answers for a message shown in the chat window.
+///
+/// A message to a group saved here under the same name is answered to that
+/// group. Any other message to several people is answered to its sender and
+/// every other recipient, so the whole conversation sees the answer. A
+/// one-to-one message is answered to its sender.
+pub fn reply_target(message: &ChatMessage, settings: &Settings, own_account: &str) -> String {
+    if let Some(group) = &message.group
+        && settings.groups.contains_key(group)
+    {
+        return group.clone();
+    }
+    let own = base_address(own_account);
+    let mut addresses: Vec<String> = vec![base_address(&message.from)];
+    for address in message.to.iter().map(|address| base_address(address)) {
+        if address != own && !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    addresses.join(",")
+}
+
 /// Returns `line` followed by the terminal bell when `bell` is set.
 pub fn notification(line: &str, bell: bool) -> String {
     if bell { format!("{line}{BELL}") } else { line.to_owned() }
@@ -285,6 +307,22 @@ mod tests {
         assert!(shown_in_inbox(&plain("bob@example.com"), &circle(), ME), "plain reply from a friend");
         assert!(!shown_in_inbox(&plain("newsletter@example.com"), &circle(), ME));
         assert!(!shown_in_inbox(&plain(ME), &circle(), ME), "own ordinary mail");
+    }
+
+    #[test]
+    fn replies_go_to_the_sender_or_the_whole_conversation() {
+        let one = from("Bob+hermes@example.com");
+        assert_eq!(reply_target(&one, &circle(), ME), "bob@example.com");
+
+        let mut several = from("bob@example.com");
+        several.to = vec!["alice+hermes@example.com".into(), "carol+hermes@example.com".into(), "bob+hermes@example.com".into()];
+        assert_eq!(reply_target(&several, &circle(), ME), "bob@example.com,carol@example.com", "everyone but me");
+
+        let mut team = several.clone();
+        team.group = Some("team".into());
+        assert_eq!(reply_target(&team, &circle(), ME), "team", "a group saved under the same name");
+        team.group = Some("unknown".into());
+        assert_eq!(reply_target(&team, &circle(), ME), "bob@example.com,carol@example.com");
     }
 
     #[test]
