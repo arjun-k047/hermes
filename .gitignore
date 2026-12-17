@@ -1,0 +1,17 @@
+# Build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local configuration and environment files
+.env
+.env.*
+*.local.toml
+hermes-filter.xml
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

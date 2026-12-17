@@ -1,0 +1,91 @@
+//! Hermes: one-to-one terminal chat carried over ordinary email.
+//!
+//! Phase 1 provides three commands:
+//! - `hermes setup` stores the Gmail app password in the OS keyring,
+//! - `hermes send <to> <message>` sends one chat message over SMTP,
+//! - `hermes inbox` lists recent chat messages over IMAP.
+
+mod cli;
+mod config;
+mod message;
+mod secrets;
+mod transport;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+
+use crate::cli::{Cli, Command};
+use crate::message::OutgoingMessage;
+use crate::transport::{GmailTransport, Transport};
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(error) = run(cli) {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let account = cli.account()?;
+    match cli.command {
+        Command::Setup => setup(&account),
+        Command::Send { to, message } => runtime()?.block_on(send(&account, &to, &message)),
+        Command::Inbox { limit } => runtime()?.block_on(inbox(&account, limit)),
+    }
+}
+
+/// Builds the single-threaded runtime used for network commands.
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("could not start the async runtime")
+}
+
+/// Prompts for the app password without echoing it and saves it in the keyring.
+fn setup(account: &str) -> Result<()> {
+    println!("Account: {account}");
+    println!("Create an app password named \"Hermes\" in your Google Account (2-Step Verification must be on).");
+    let password = rpassword::prompt_password("App password: ").context("could not read the password")?;
+    let entry = secrets::entry_for(account)?;
+    secrets::store(&entry, &password)?;
+    println!("Saved in the system keyring. The login is checked the first time you run `hermes send` or `hermes inbox`.");
+    Ok(())
+}
+
+async fn send(account: &str, to: &str, body: &str) -> Result<()> {
+    let recipient = config::plus_address(to)?;
+    let password = secrets::load(&secrets::entry_for(account)?, account)?;
+    let outgoing = OutgoingMessage {
+        from: account.to_owned(),
+        to: recipient.clone(),
+        body: body.to_owned(),
+        message_id: message::new_message_id(account),
+        in_reply_to: None,
+        date: unix_now(),
+    };
+    GmailTransport::new(account, password).send(&outgoing).await?;
+    println!("Sent to {recipient}.");
+    Ok(())
+}
+
+async fn inbox(account: &str, limit: usize) -> Result<()> {
+    let password = secrets::load(&secrets::entry_for(account)?, account)?;
+    let messages = GmailTransport::new(account, password).recent(limit).await?;
+    if messages.is_empty() {
+        println!("No Hermes messages yet.");
+    }
+    for message in messages {
+        let date = message.date.as_deref().unwrap_or("unknown date");
+        println!("[{date}] {}: {}", message.from, message.body);
+    }
+    Ok(())
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
