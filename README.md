@@ -125,18 +125,18 @@ gang movie tonight?         send to a named group
 /quit                       stop (Ctrl+C also works)
 ```
 
-Recipients follow the same rules as `hermes send`, and one more: the name the window shows on a friend's messages works too, in any case, even when you saved them under another nickname (a friend saved as `bob` who signs as `Bobby` can be answered with `Bobby hi`). If that name could mean two people, the window says so instead of guessing; names with spaces cannot be typed as one word, so use the saved nickname for those. Friends added with `/add` and groups created with `/group` are saved to the settings file and count immediately, without restarting the window: a new friend's messages are shown and they can be messaged, and a new group can be used as a recipient. A message to a group (`gang …`, `/to gang` or `@gang …`) is one mail with every member in `To` and the group name in the `X-Hermes-Group` header; incoming group messages show the group name. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
+Recipients follow the same rules as `hermes send`, and one more: the name the window shows on a friend's messages works too, in any case, even when you saved them under another nickname (a friend saved as `bob` who signs as `Bobby` can be answered with `Bobby hi`). If that name could mean two people, the window says so instead of guessing; names with spaces cannot be typed as one word, so use the saved nickname for those. Friends added with `/add` and groups created with `/group` are saved to the settings file and count immediately, without restarting the window: a new friend's messages are shown and they can be messaged, and a new group can be used as a recipient. A message to a group (`gang …`, `/to gang` or `@gang …`) reaches every member as one message that names the group (on Firebase, a copy in each member's inbox; by Gmail, one mail with every member in `To` and the group name in the `X-Hermes-Group` header); incoming group messages show the group name. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
 
 - Only messages whose From address is a saved friend are shown (group members are always saved friends), including ordinary replies written in a mail app, so the rest of your mailbox never appears. An invitation from anyone else is shown once as a chat request, with the bell, to answer with `/accept` or `/ignore`; their other mail is skipped silently. The `--all` option of earlier versions no longer has an effect. Your own mail is not shown again; the window prints what you send as you send it. The From address is not authenticated, so this keeps unwanted mail out of view rather than proving who sent a message.
 - `--quiet` turns off the bell.
 - The window opens with a green **HERMES** heading. Your own name is shown in soft green, friends' names in soft pink, and dates, groups and hints in muted grey; message text keeps your terminal's colour. `hermes inbox` uses the same colours. Colour is used only when output goes to a terminal, and is turned off by setting the `NO_COLOR` environment variable to any value (see https://no-color.org).
-- IDLE is renewed every nine minutes, before Gmail drops an idle connection. If the connection drops anyway, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login stops the command instead of retrying.
+- If the connection to Firebase or Gmail drops, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login or sign-in stops the command instead of retrying. With Gmail, IMAP IDLE is renewed every nine minutes, before Gmail drops an idle connection.
 - Typing happens on a prompt line (`> `) at the bottom. A message that arrives while you are typing is printed above it on its own line, and what you had typed is drawn again below, ready to finish. The up arrow brings back earlier lines. This works in cmd, PowerShell and Windows Terminal as well as Unix terminals.
 - Ctrl+D on an empty line also stops the window. When standard input is not a terminal, the window only watches. Watching never marks mail as read.
 
 ### Nicknames, friends and groups
 
-- **Your nickname** is sent as the display name of your From address, so recipients see it in their inbox. Inbox shows a sender's own nickname when their mail carries one, otherwise your nickname for that friend, otherwise the address.
+- **Your nickname** is sent with every message (by Gmail, as the display name of your From address), so recipients see it. Hermes shows a sender's own nickname when their message carries one, otherwise your nickname for that friend, otherwise the address.
 - **Friends** map a nickname (letters, digits, `-`, `_` or `.`) to an address. Recipients can be nicknames, group names or full addresses, separated by commas.
 - **Group messages** are one mail with every recipient in `To`, so replies stay in one conversation. A message sent to a named group carries an `X-Hermes-Group` header; inbox marks group messages with the group name, or lists the other recipients.
 - **`hermes remove`** removes a friend (also from every group; a group left empty is deleted) or a group by name. Given an address, it deletes that address's app password and Hermes sign-in from the system keyring and, if it is the saved default account, clears the default. It reports what it removed, or that nothing was saved.
@@ -146,10 +146,10 @@ Recipients follow the same rules as `hermes send`, and one more: the name the wi
 Hermes shows chat only from people you have accepted. To start chatting:
 
 1. You run `hermes invite` and send your friend the line it prints, for example `hermes add alice alice+hermes@example.com`, over any app.
-2. Your friend runs that line: you are saved as their friend and Hermes mails you an invitation.
-3. You see a chat request from them in `hermes requests`, at the end of `hermes inbox`, or in the chat window. `hermes accept <address>` (or `/accept`) saves them as your friend and mails them an acceptance, so the chat is open on both sides. `hermes ignore <address>` (or `/ignore`) hides their requests for good.
+2. Your friend runs that line: you are saved as their friend and Hermes sends you an invitation (through Firebase when you use it, otherwise by email).
+3. You see a chat request from them in `hermes requests`, at the end of `hermes inbox`, or in the chat window. `hermes accept <address>` (or `/accept`) saves them as your friend and sends them an acceptance, so the chat is open on both sides. `hermes ignore <address>` (or `/ignore`) hides their requests for good.
 
-Adding someone with `hermes add` works the same way from your side: they get your invitation as a chat request. A request line shows only the sender's name and address, never text from the mail. An invitation is readable in an ordinary mail app too, and says how to accept, so a friend who has not installed Hermes yet still understands it. Requests are found by the `X-Hermes-Kind` header; the From address is not authenticated, so a request shows who the mail claims to be from.
+Adding someone with `hermes add` works the same way from your side: they get your invitation as a chat request. A request line shows only the sender's name and address, never text from the mail. An invitation sent by email is readable in an ordinary mail app too, and says how to accept, so a friend who has not installed Hermes yet still understands it. Invitations are marked as such (a `kind` on Firebase, the `X-Hermes-Kind` header in mail). On Firebase the sender's address is checked against their verified sign-in; in mail the From address is not authenticated, so a request shows who the mail claims to be from.
 
 Names and message text from other people are shown with control characters removed, so mail cannot send escape sequences to your terminal.
 
@@ -203,14 +203,21 @@ HERMES_FIREBASE_API_KEY=<Web API key> HERMES_FIREBASE_DATABASE_URL=https://<proj
 
 ## Roadmap
 
-Not built yet, roughly in order:
+Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
-1. Local message history that survives a restart.
-2. A setup wizard that checks the login and, for Gmail, writes a ready filter.
-3. A full-screen terminal chat view.
-4. Published Linux release builds (Windows builds are attached to the GitHub releases).
-5. OpenPGP end-to-end encryption, using keys exported from OpenKeychain.
-6. Hermes 2: an optional real-time relay on a phone, with Firebase and email as the fallback.
+- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`.
+
+Planned, in order:
+
+| Version | What |
+|---|---|
+| 0.6 | Local message history that survives a restart, after which delivered messages can be removed from Firebase |
+| 0.7 | A setup wizard: `hermes` alone guides a first-time user; for Gmail it checks the login and writes a ready filter |
+| 0.8 | A full-screen terminal chat view: chat list, open chat and prompt |
+| 0.9 | Published Linux release builds next to the Windows ones, with one checksums file |
+| 0.10 | OpenPGP end-to-end encryption, using keys exported from OpenKeychain |
+| 1.0 | Hermes 1: everything above tested with friends on Windows and Linux |
+| 2.0 | Hermes 2: an optional real-time relay on a phone, with Firebase and email as the fallback |
 
 ## License
 
