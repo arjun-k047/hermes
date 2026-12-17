@@ -18,10 +18,12 @@ use crate::message::{ChatMessage, HERMES_HEADER, HERMES_VERSION};
 
 /// How long one IDLE command runs before it is renewed.
 ///
-/// RFC 2177 asks clients to renew IDLE within 29 minutes, and Gmail ends idle
-/// connections sooner, so ten minutes keeps the connection alive and also
-/// bounds how long a silently dropped connection goes unnoticed.
-pub const IDLE_REFRESH: Duration = Duration::from_secs(10 * 60);
+/// RFC 2177 asks clients to renew IDLE within 29 minutes, but Gmail resets
+/// connections that stay in one IDLE command for about ten minutes, which
+/// shows up as a failure to end IDLE. Renewing every nine minutes stays ahead
+/// of that and also bounds how long a silently dropped connection goes
+/// unnoticed. Drops that still happen are handled by reconnecting.
+pub const IDLE_REFRESH: Duration = Duration::from_secs(9 * 60);
 
 /// Terminal bell, written after a new message unless `--quiet` is given.
 pub const BELL: char = '\u{7}';
@@ -194,6 +196,13 @@ mod tests {
     fn idle_is_renewed_well_inside_the_rfc_limit() {
         assert!(IDLE_REFRESH < Duration::from_secs(29 * 60));
         assert!(IDLE_REFRESH >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn idle_is_renewed_before_gmail_drops_an_idle_connection() {
+        // Gmail has been seen resetting connections left in IDLE for ten minutes.
+        assert!(IDLE_REFRESH < Duration::from_secs(10 * 60));
+        assert_eq!(IDLE_REFRESH, Duration::from_secs(9 * 60));
     }
 
     fn circle() -> Settings {

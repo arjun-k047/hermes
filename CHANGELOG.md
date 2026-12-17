@@ -4,6 +4,14 @@ All notable changes to Hermes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `hermes watch` renews IMAP IDLE every nine minutes instead of ten. Gmail
+  resets connections left in IDLE for about ten minutes, which showed up as
+  "could not end IMAP IDLE" followed by a reconnect.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
