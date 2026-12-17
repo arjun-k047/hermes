@@ -24,6 +24,10 @@ All notable changes to Hermes are listed here. The format follows
 - `hermes inbox` and `hermes requests` combine Firebase and Gmail in time
   order; the chat window watches both. `hermes remove <address>` also deletes
   the Hermes sign-in.
+- `hermes delete-account` deletes the Hermes account in use: the messages
+  stored for it on Firebase, the friends it accepted, its address entry, the
+  account itself and its sign-in on this computer. Messages it sent stay with
+  their recipients.
 - Several accounts on one computer: each uses its own Hermes sign-in and its
   own nickname (`[names]` in the settings file). Setting up another account
   no longer makes it the default; `hermes setup --default` does. Adding your

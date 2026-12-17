@@ -2,7 +2,7 @@
 
 Hermes is a terminal messenger for plain-text chat, one-to-one or in a small group. Messages travel through Hermes on Firebase, a shared Firebase Realtime Database that delivers them live, or as ordinary email through each person's own Gmail account, or both: each message goes through Firebase when the recipient uses it, and by Gmail otherwise. See [Hermes on Firebase](#hermes-on-firebase).
 
-**Status:** an early command-line prototype. It sends and lists chat messages, supports nicknames, friends, group messages and invitations, and has a live chat window that shows new messages as they arrive and sends what you type; see [Roadmap](#roadmap) for what is not built yet.
+**Status:** an early command-line prototype. It sends and lists chat messages, supports nicknames, friends, group messages and invitations, and has a live chat window in colour that shows new messages as they arrive and sends what you type, with `/r` to answer the last message; see [Roadmap](#roadmap) for what is not built yet.
 
 > **Note:** messages are not yet end-to-end encrypted, so Google can read them, whether they go through Firebase or Gmail. End-to-end encryption is planned.
 
@@ -32,9 +32,13 @@ For Gmail, as well or instead:
 ## Usage
 
 ```sh
-# Once: save your app password in the system keyring (prompted, not echoed),
-# remember your address, and set the nickname others see (asked for, or --name)
-hermes setup you@example.com --name "Alice"
+# Once: create your Hermes account (or sign in to it) with a Hermes password,
+# verify your address by email, and set the nickname others see
+hermes setup --firebase you@example.com --name "Alice"
+
+# Optional: also use Gmail, for friends who are not on Hermes yet (asks for an
+# app password; see Requirements)
+hermes setup you@example.com
 
 # Print the line a friend runs to add you (they get it by any route you like)
 hermes invite
@@ -66,9 +70,17 @@ hermes i
 # type are sent (/help inside, /quit or Ctrl+C to stop)
 hermes w
 
-# Remove a friend or group, or an address's saved app password
+# Remove a friend or group, or an address's saved app password and sign-in
 hermes rm bob
 hermes rm you@example.com
+
+# Use another account for one command, or for every command in this window
+hermes -a other@example.com inbox
+set HERMES_ACCOUNT=other@example.com          (cmd)
+$env:HERMES_ACCOUNT = "other@example.com"     (PowerShell)
+
+# Delete your Hermes account and everything it stored on Firebase
+hermes delete-account
 ```
 
 `s`, `i`, `w` and `rm` are short for `send`, `inbox`, `watch` and `remove`. Addresses are sent to their `+hermes` form.
@@ -89,6 +101,7 @@ hermes rm you@example.com
 | `hermes friends` | | | Lists you, your friends and your groups. |
 | `hermes group` | | `NAME NICK1,NICK2` | Creates or replaces a named group of saved friends. |
 | `hermes remove` | `rm` | `NAME_OR_ADDRESS` | Removes a friend or group by name, or an address's saved app password and Hermes sign-in. |
+| `hermes delete-account` | | `[--yes]` | Deletes the Hermes account in use on Firebase: its stored messages, the friends it accepted, the account itself and its sign-in on this computer. Asks you to type the address first (unless `--yes`), and may ask for the Hermes password once. Messages it sent stay with their recipients. |
 
 Every command also accepts `--account ADDRESS` (or `-a`) to use another account; `hermes --version` and `hermes --help` show the version and the built-in help.
 
