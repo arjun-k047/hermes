@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config;
 
-/// Terminal chat carried over ordinary email.
+/// Terminal chat with live delivery through Firebase, and Gmail as a fallback.
 #[derive(Debug, Parser)]
 #[command(name = "hermes", version, about)]
 pub struct Cli {

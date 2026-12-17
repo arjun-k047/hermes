@@ -106,7 +106,7 @@ pub fn invite_text(sender: &str, account: &str) -> String {
     format!(
         "{sender} wants to chat with you on Hermes.\n\n\
          If you use Hermes, accept with:\n    hermes accept {}\n\n\
-         Hermes is a terminal chat app that carries messages as ordinary email: \
+         Hermes is a terminal chat app; messages travel through Firebase, or by email: \
          https://github.com/arjun-k047/hermes",
         base_address(account)
     )

@@ -1,4 +1,5 @@
-//! Hermes: terminal chat carried over ordinary email.
+//! Hermes: terminal chat with live delivery through Firebase, and Gmail as a
+//! fallback.
 //!
 //! Commands:
 //! - `hermes setup <address> [--name <nickname>]` stores the Gmail app
