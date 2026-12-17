@@ -2,7 +2,7 @@
 
 Hermes is a terminal messenger that carries plain-text chat messages, one-to-one or to a small group, as ordinary email through each person's own mail account. There is no Hermes server: both people run Hermes, and their mail provider delivers the messages.
 
-**Status:** a command-line prototype with nicknames, friends and group messages. Encryption, invitations, local history and the chat screen are planned for later phases.
+**Status:** an early command-line prototype. It sends and lists chat messages and supports nicknames, friends and group messages; see [Roadmap](#roadmap) for what is not built yet.
 
 ## How it works
 
@@ -64,7 +64,7 @@ Names and message text from other people are shown with control characters remov
 
 - The app password is stored only in the operating system keyring (Windows Credential Manager or the Secret Service on Linux). It is never written to a file or printed.
 - An app password grants access to the whole mailbox. It can be revoked at any time from your Google Account.
-- In this phase messages are **not encrypted**: the mail provider stores them as readable text. Treat Hermes chat like ordinary email.
+- Messages are **not encrypted**: the mail provider stores them as readable text. Treat Hermes chat like ordinary email.
 
 ## Building
 
@@ -79,11 +79,10 @@ On Windows the project builds with the `x86_64-pc-windows-gnu` target and a MinG
 
 ## Roadmap
 
-Version 1:
+Not built yet, roughly in order:
 
-1. Command-line send and receive (this phase).
-2. Contacts, invitations and local message history.
-3. Terminal chat screen.
-4. Published Linux and Windows release builds.
-
-Planned later: OpenPGP end-to-end encryption, and in version 2 an optional real-time relay for near-instant delivery, with email as the fallback.
+1. Invitations, so mail from people you have not accepted is never shown, and local message history.
+2. A full-screen terminal chat view.
+3. Published Linux and Windows release builds with checksums.
+4. OpenPGP end-to-end encryption.
+5. Hermes 2: an optional real-time relay for near-instant delivery, with email as the fallback.
