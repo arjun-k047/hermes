@@ -132,11 +132,14 @@ On Windows the project builds with the `x86_64-pc-windows-gnu` target and a MinG
 
 Not built yet, roughly in order:
 
-1. Invitations, so mail from people you have not accepted is never shown, and local message history.
-2. A full-screen terminal chat view.
-3. Published Linux release builds (Windows builds are attached to the GitHub releases).
-4. OpenPGP end-to-end encryption.
-5. Hermes 2: an optional real-time relay for near-instant delivery, with email as the fallback.
+1. Invitations, so mail from people you have not accepted is never shown.
+2. Local message history that survives a restart.
+3. A setup wizard that checks the login and writes a ready Gmail filter.
+4. A full-screen terminal chat view.
+5. Published Linux release builds (Windows builds are attached to the GitHub releases).
+6. OpenPGP end-to-end encryption, using keys exported from OpenKeychain.
+7. Hermes 2: an optional real-time relay for near-instant delivery, with email as the fallback.
+8. Later: Firebase as an optional backend, for more messages a day than Gmail's sending limit allows.
 
 ## License
 
