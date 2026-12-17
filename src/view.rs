@@ -56,8 +56,14 @@ pub fn group_label(message: &ChatMessage, settings: &Settings, own_account: &str
 }
 
 /// Formats one inbox line: date, sender, optional group, then the message text.
+///
+/// A message from the user's own address is shown as a sent line (see
+/// [`sent_line`]), so the inbox reads as a conversation in order.
 pub fn inbox_line(message: &ChatMessage, settings: &Settings, own_account: &str) -> String {
     let date = message.date.as_deref().unwrap_or("unknown date");
+    if base_address(&message.from) == base_address(own_account) {
+        return sent_line(settings, &message.to, message.group.as_deref(), &message.body, date);
+    }
     let sender = sender_label(message, settings);
     let body = clean(&message.body);
     match group_label(message, settings, own_account) {
@@ -140,7 +146,26 @@ mod tests {
             message_id: None,
             in_reply_to: None,
             date: Some("2026-12-17T10:00:00Z".into()),
+            hermes: true,
         }
+    }
+
+    #[test]
+    fn own_chat_mail_is_shown_as_sent() {
+        let mut settings = settings();
+        settings.name = Some("Alice".into());
+        let mine = message("Alice@example.com", Some("Alice"), &["bob+hermes@example.com"], None);
+        assert_eq!(
+            inbox_line(&mine, &settings, "alice@example.com"),
+            "[2026-12-17T10:00:00Z] Alice → bob: hello"
+        );
+    }
+
+    #[test]
+    fn plain_reply_from_a_friend_reads_like_a_message() {
+        let mut reply = message("bob@example.com", Some("Bob"), &["alice+hermes@example.com"], None);
+        reply.hermes = false;
+        assert_eq!(inbox_line(&reply, &settings(), "alice@example.com"), "[2026-12-17T10:00:00Z] Bob: hello");
     }
 
     #[test]

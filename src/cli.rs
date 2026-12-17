@@ -40,7 +40,7 @@ pub enum Command {
         #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         message: Vec<String>,
     },
-    /// Show recent chat messages from the Hermes folder.
+    /// Show recent chat messages, including replies from friends written in a mail app.
     #[command(visible_alias = "i")]
     Inbox {
         /// Number of most recent messages to show.

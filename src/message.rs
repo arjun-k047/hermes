@@ -7,6 +7,12 @@
 //! A message to several people is one mail with every recipient in `To`, so
 //! replies stay in a single conversation. When it was sent to a named group,
 //! the `X-Hermes-Group` header carries the group name for display.
+//!
+//! Every chat mail sets `Reply-To` to the sender's `+hermes` address, so a
+//! reply written in an ordinary mail app comes back to the address Hermes
+//! reads. Such replies carry no marker header; [`parse`] still accepts them,
+//! marks them with `hermes: false`, and keeps only their new text (see
+//! [`strip_quoted_reply`]). Callers decide which of them to show.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,7 +23,7 @@ use mail_builder::headers::address::Address;
 use mail_builder::headers::raw::Raw;
 use mail_parser::MessageParser;
 
-use crate::contacts;
+use crate::{config, contacts};
 
 /// Marker header present on every Hermes mail.
 pub const HERMES_HEADER: &str = "X-Hermes-Version";
@@ -65,6 +71,36 @@ pub struct ChatMessage {
     pub in_reply_to: Option<String>,
     /// Date header rendered as RFC 3339, when present.
     pub date: Option<String>,
+    /// `true` for mail sent by Hermes (it carries the marker header); `false`
+    /// for an ordinary mail, such as a reply written in a mail app.
+    pub hermes: bool,
+}
+
+/// Returns the new text of a reply written in a mail app, without the quoted
+/// earlier messages.
+///
+/// Lines starting with `>` are dropped, and everything from an attribution
+/// line (`On … wrote:`, which mail apps may wrap over two lines) or an
+/// `-----Original Message-----` separator onwards is cut. If nothing is left,
+/// the original text is kept so a message is never shown empty. Attribution
+/// lines in other languages are not recognised.
+pub fn strip_quoted_reply(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let wrote = |candidate: &str| candidate.trim_end().ends_with("wrote:");
+        let attribution = trimmed.starts_with("On ")
+            && (wrote(trimmed) || lines.get(index + 1).is_some_and(|next| wrote(next)));
+        if attribution || trimmed == "-----Original Message-----" {
+            break;
+        }
+        if !trimmed.starts_with('>') {
+            kept.push(line);
+        }
+    }
+    let new_text = kept.join("\n").trim().to_owned();
+    if new_text.is_empty() { text.trim().to_owned() } else { new_text }
 }
 
 /// Creates a new, practically unique Message-ID for a mail sent by `from`.
@@ -93,8 +129,16 @@ pub fn build(message: &OutgoingMessage) -> Result<Vec<u8>> {
         None => message.from.as_str().into(),
     };
     let to: Address = message.to.iter().map(String::as_str).collect::<Vec<_>>().into();
+    // Replies written in a mail app go to Reply-To, so they arrive at the
+    // sender's +hermes address rather than the plain one.
+    let reply_address = config::plus_address(&message.from)?;
+    let reply_to: Address = match &message.from_name {
+        Some(name) => (name.clone(), reply_address).into(),
+        None => reply_address.into(),
+    };
     let mut builder = MessageBuilder::new()
         .from(from)
+        .reply_to(reply_to)
         .to(to)
         .subject(SUBJECT)
         .message_id(message.message_id.as_str())
@@ -110,18 +154,22 @@ pub fn build(message: &OutgoingMessage) -> Result<Vec<u8>> {
     Ok(builder.write_to_vec()?)
 }
 
-/// Parses a raw mail and returns it only if it is a Hermes chat mail.
+/// Parses a raw mail into a chat message.
 ///
-/// Mail without the marker header, or with an unknown version, yields `None`
-/// so that ordinary email is never shown as chat. A group header that is not
-/// a valid group name is ignored.
+/// Mail with the current marker header is Hermes mail (`hermes: true`). Mail
+/// without it, such as a reply written in a mail app, is returned with
+/// `hermes: false` and only its new text; whether to show it is decided by
+/// the caller (see [`crate::watch`]). Mail with a marker of an unknown
+/// version yields `None`, and a group header that is not a valid group name
+/// is ignored.
 pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
     let mail = MessageParser::default().parse(raw)?;
 
-    let marker = mail.headers().get(HERMES_HEADER)?;
-    if std::str::from_utf8(marker.raw_value()).ok()?.trim() != HERMES_VERSION {
-        return None;
-    }
+    let hermes = match mail.headers().get(HERMES_HEADER) {
+        Some(marker) if std::str::from_utf8(marker.raw_value()).ok()?.trim() == HERMES_VERSION => true,
+        Some(_) => return None,
+        None => false,
+    };
 
     let sender = mail.from()?.first()?;
     let from = sender.address()?.to_owned();
@@ -139,10 +187,11 @@ pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
         .get(GROUP_HEADER)
         .and_then(|header| std::str::from_utf8(header.raw_value()).ok())
         .and_then(|value| contacts::validate_nickname(value).ok());
-    let body = mail
+    let text = mail
         .body_text(0)
         .map(|text| text.replace("\r\n", "\n").trim_end_matches('\n').to_owned())
         .unwrap_or_default();
+    let body = if hermes { text } else { strip_quoted_reply(&text) };
 
     Some(ChatMessage {
         from,
@@ -153,6 +202,7 @@ pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
         message_id: mail.message_id().map(str::to_owned),
         in_reply_to: mail.in_reply_to().and_then(|ids| ids.first().map(str::to_owned)),
         date: mail.date().map(|date| date.to_rfc3339()),
+        hermes,
     })
 }
 
@@ -244,9 +294,71 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_mail_is_ignored() {
+    fn hermes_mail_is_marked_as_hermes() {
+        assert!(parse(&build(&sample()).unwrap()).unwrap().hermes);
+    }
+
+    #[test]
+    fn reply_to_is_the_senders_plus_address() {
+        let raw = String::from_utf8(build(&sample()).unwrap()).unwrap();
+        let reply_to = raw.lines().find(|line| line.starts_with("Reply-To:")).expect("Reply-To header");
+        assert!(reply_to.contains("alice+hermes@example.com"), "unexpected {reply_to}");
+
+        let mut named = sample();
+        named.from_name = Some("Alice".into());
+        named.from = "alice+hermes@example.com".into();
+        let raw = String::from_utf8(build(&named).unwrap()).unwrap();
+        let reply_to = raw.lines().find(|line| line.starts_with("Reply-To:")).expect("Reply-To header");
+        assert!(reply_to.contains("Alice") && reply_to.contains("<alice+hermes@example.com>"), "unexpected {reply_to}");
+        assert!(!reply_to.contains("+hermes+hermes"), "an existing plus tag is kept as is");
+    }
+
+    #[test]
+    fn ordinary_mail_is_parsed_as_plain() {
         let raw = b"From: someone@example.com\r\nTo: alice@example.com\r\nSubject: Hi\r\n\r\nNot a chat.\r\n";
-        assert_eq!(parse(raw), None);
+        let parsed = parse(raw).expect("ordinary mail");
+        assert!(!parsed.hermes);
+        assert_eq!(parsed.from, "someone@example.com");
+        assert_eq!(parsed.body, "Not a chat.");
+    }
+
+    #[test]
+    fn plain_reply_keeps_only_the_new_text() {
+        let raw = concat!(
+            "From: Bob <bob@example.com>\r\n",
+            "To: alice+hermes@example.com\r\n",
+            "Subject: Re: Hermes message\r\n",
+            "In-Reply-To: <test-1@hermes.example.com>\r\n",
+            "Date: Wed, 17 Dec 2026 14:05:00 +0530\r\n",
+            "\r\n",
+            "Sure, 8 works.\r\n",
+            "\r\n",
+            "On Wed, 17 Dec 2026 at 14:01, Alice <alice+hermes@example.com> wrote:\r\n",
+            "> movie tonight?\r\n",
+        );
+        let parsed = parse(raw.as_bytes()).expect("plain reply");
+        assert!(!parsed.hermes);
+        assert_eq!(parsed.from_name.as_deref(), Some("Bob"));
+        assert_eq!(parsed.body, "Sure, 8 works.");
+        assert_eq!(parsed.in_reply_to.as_deref(), Some("test-1@hermes.example.com"));
+    }
+
+    #[test]
+    fn quoted_history_is_removed() {
+        assert_eq!(
+            strip_quoted_reply("Yes!\n\nOn Wed, 17 Dec 2026 at 14:01, Alice Liddell <\nalice+hermes@example.com> wrote:\n\n> hi\n"),
+            "Yes!",
+            "attribution wrapped over two lines"
+        );
+        assert_eq!(strip_quoted_reply("> question?\nanswer\n> another?\nsecond answer"), "answer\nsecond answer");
+        assert_eq!(strip_quoted_reply("ok\n\n-----Original Message-----\nFrom: Alice\nhi"), "ok");
+        assert_eq!(strip_quoted_reply("line one\n\nline three"), "line one\n\nline three", "nothing quoted");
+        assert_eq!(strip_quoted_reply("> only a quote"), "> only a quote", "never empty");
+        assert_eq!(
+            strip_quoted_reply("On the way, see you soon"),
+            "On the way, see you soon",
+            "a line starting with On is not an attribution"
+        );
     }
 
     #[test]

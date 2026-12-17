@@ -11,7 +11,10 @@ Hermes is a terminal messenger that carries plain-text chat messages, one-to-one
 - Messages are sent over SMTP and read over IMAP, both with implicit TLS (rustls with the Mozilla root store).
 - Every chat mail carries an `X-Hermes-Version: 1` header and the fixed subject `Hermes message`; threading uses the standard `Message-ID` and `In-Reply-To` headers.
 - Chat mail is addressed to the recipient's `+hermes` plus address, so a mail filter can keep it out of the inbox and file it under a `Hermes` label.
-- `hermes inbox` reads the `Hermes` folder read-only (falling back to `INBOX` if the label does not exist yet) and shows only mail that carries the Hermes header.
+- Chat mail sets `Reply-To` to the sender's `+hermes` address, so a friend who answers with an ordinary reply in Gmail or another mail app replies to the address Hermes reads.
+- Hermes reads, read-only, the folder holding all mail (Gmail's "All Mail", found by its `\All` IMAP attribute), so it finds chat mail whether it was filed under the `Hermes` label or arrived in the inbox. Without such a folder it reads the `Hermes` label, then `INBOX`.
+- It shows mail that carries the Hermes header, plus ordinary mail from saved friends, such as a reply written in a mail app. For ordinary mail only the new text is shown: quoted lines (`>`) and everything from an "On … wrote:" or "-----Original Message-----" line onwards are dropped.
+- `hermes inbox` lists Hermes mail from anyone and ordinary mail from saved friends; your own chat mail is listed as sent lines, so the conversation reads in order.
 - `hermes watch` keeps an IMAP connection open with IDLE, so new chat mail is shown as soon as the server reports it, and sends lines typed into the same window.
 
 ## Requirements
@@ -88,7 +91,7 @@ gang movie tonight?         send to a named group
 
 Recipients follow the same rules as `hermes send`. Friends added with `/add` and groups created with `/group` are saved to the settings file and count immediately, without restarting the window: a new friend's messages are shown and they can be messaged, and a new group can be used as a recipient. A message to a group (`gang …`, `/to gang` or `@gang …`) is one mail with every member in `To` and the group name in the `X-Hermes-Group` header; incoming group messages show the group name. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
 
-- Only messages whose From address is a saved friend are shown (group members are always saved friends); other mail is skipped silently. `--all` shows messages from anyone. The From address is not authenticated, so this keeps unwanted chat mail out of view rather than proving who sent a message.
+- Only messages whose From address is a saved friend are shown (group members are always saved friends); other mail is skipped silently. `--all` shows Hermes mail from anyone. Ordinary mail, such as a reply written in a mail app, is shown only from saved friends, even with `--all`, so the rest of your mailbox never appears. Your own mail is not shown again; the window prints what you send as you send it. The From address is not authenticated, so this keeps unwanted mail out of view rather than proving who sent a message.
 - `--quiet` turns off the bell.
 - IDLE is renewed every ten minutes. If the connection drops, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login stops the command instead of retrying.
 - Input is read line by line from the console, so a message that arrives while you are typing is printed in the middle of your line; what you typed is kept and is sent when you press Enter.

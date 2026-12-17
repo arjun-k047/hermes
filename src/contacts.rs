@@ -155,6 +155,16 @@ pub fn resolve_recipients(settings: &Settings, spec: &str) -> Result<Recipients>
     Ok(Recipients { addresses, group })
 }
 
+/// Returns the addresses of all saved friends, without plus tags, in lower
+/// case, sorted and without duplicates. Used to find replies from friends
+/// that were written in an ordinary mail app.
+pub fn friend_addresses(settings: &Settings) -> Vec<String> {
+    let mut addresses: Vec<String> = settings.friends.values().map(|address| config::base_address(address)).collect();
+    addresses.sort();
+    addresses.dedup();
+    addresses
+}
+
 /// Returns the nickname of the friend whose address matches `address`, ignoring plus tags.
 pub fn nickname_for<'s>(settings: &'s Settings, address: &str) -> Option<&'s str> {
     let target = config::base_address(address);
@@ -272,6 +282,17 @@ mod tests {
         let error = resolve_recipients(&settings_with_friends(), "joel").unwrap_err().to_string();
         assert!(error.contains("hermes add joel"), "unexpected error: {error}");
         assert!(resolve_recipients(&Settings::default(), " , ").is_err());
+    }
+
+    #[test]
+    fn friend_addresses_are_plain_sorted_and_unique() {
+        let mut settings = settings_with_friends();
+        add_friend(&mut settings, "bobby", "Bob+Work@Example.com").unwrap();
+        assert_eq!(
+            friend_addresses(&settings),
+            vec!["bob@example.com".to_owned(), "carol@example.com".to_owned()]
+        );
+        assert!(friend_addresses(&Settings::default()).is_empty());
     }
 
     #[test]

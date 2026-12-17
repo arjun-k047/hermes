@@ -266,9 +266,18 @@ async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Resul
 }
 
 /// Prints up to `limit` of the most recent chat messages for `account`, oldest first.
+///
+/// Hermes mail is listed from anyone; ordinary mail only when it comes from a
+/// saved friend, which is how replies written in a mail app appear.
 async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
-    let messages = GmailTransport::new(account, password).recent(limit).await?;
+    let criteria = watch::chat_criteria(&contacts::friend_addresses(settings));
+    let messages: Vec<_> = GmailTransport::new(account, password)
+        .recent(limit, &criteria)
+        .await?
+        .into_iter()
+        .filter(|message| watch::shown_in_inbox(message, settings, account))
+        .collect();
     if messages.is_empty() {
         println!("No Hermes messages yet.");
     }
@@ -334,7 +343,7 @@ async fn watch(
         }
         watch::WatchEvent::Message(message) => {
             let settings = settings.borrow();
-            if watch::should_show(message, &settings, show_all) {
+            if watch::should_show(message, &settings, show_all, account) {
                 println!("{}", watch::notification(&view::inbox_line(message, &settings, account), bell));
             }
         }
@@ -347,8 +356,11 @@ async fn watch(
     // keeps being watched, and the other way round. Whichever finishes first
     // (Ctrl+C or a fatal error in the watcher, /quit or end of input in the
     // chat) ends the command.
+    // Rebuilt before every search, so a friend added with /add is searched for
+    // (including their replies from a mail app) without reconnecting.
+    let criteria = || watch::chat_criteria(&contacts::friend_addresses(&settings.borrow()));
     tokio::select! {
-        watched = transport.watch(&mut on_event) => watched?,
+        watched = transport.watch(&criteria, &mut on_event) => watched?,
         chatted = chat_input(&transport, account, &settings, path, &mut lines_rx), if interactive => chatted,
     }
     println!("Stopped watching.");
@@ -464,6 +476,7 @@ mod tests {
             message_id: None,
             in_reply_to: None,
             date: None,
+            hermes: true,
         }
     }
 
@@ -471,11 +484,15 @@ mod tests {
     fn added_friend_counts_at_once_and_is_saved() {
         let path = temp_config("add");
         let mut settings = Settings::default();
-        assert!(!watch::should_show(&message_from("joel@example.com"), &settings, false));
+        assert!(!watch::should_show(&message_from("joel@example.com"), &settings, false, "alice@example.com"));
 
         let line = save_friend(&mut settings, "Joel", "joel@example.com", Some(&path)).unwrap();
         assert_eq!(line, "Added friend joel (joel@example.com).");
-        assert!(watch::should_show(&message_from("joel@example.com"), &settings, false), "incoming filter");
+        assert!(
+            watch::should_show(&message_from("joel@example.com"), &settings, false, "alice@example.com"),
+            "incoming filter"
+        );
+        assert_eq!(contacts::friend_addresses(&settings), vec!["joel@example.com".to_owned()], "searched for plain replies");
         assert_eq!(
             contacts::resolve_recipients(&settings, "joel").unwrap().addresses,
             vec!["joel+hermes@example.com".to_owned()],

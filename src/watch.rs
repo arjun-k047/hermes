@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use crate::config::Settings;
+use crate::config::{Settings, base_address};
 use crate::contacts::nickname_for;
 use crate::message::{ChatMessage, HERMES_HEADER, HERMES_VERSION};
 
@@ -63,9 +63,25 @@ impl Backoff {
     }
 }
 
-/// IMAP search for chat mail with a UID greater than `after_uid`.
-pub fn search_query(after_uid: u32) -> String {
-    format!("UID {}:* HEADER {HERMES_HEADER} {HERMES_VERSION}", after_uid.saturating_add(1))
+/// IMAP search criteria for chat mail: mail carrying the Hermes marker
+/// header, or any mail from one of `friend_addresses`.
+///
+/// Replies written in an ordinary mail app have no marker, so mail from saved
+/// friends is matched by sender as well. IMAP `FROM` matches a substring, so
+/// callers check the exact address again after fetching.
+pub fn chat_criteria(friend_addresses: &[String]) -> String {
+    // IMAP OR takes exactly two keys, so the list is nested from the right:
+    // OR a OR b c. Addresses are validated (no quotes or spaces), so quoting
+    // them is enough.
+    let mut keys: Vec<String> = vec![format!("HEADER {HERMES_HEADER} {HERMES_VERSION}")];
+    keys.extend(friend_addresses.iter().map(|address| format!("FROM \"{address}\"")));
+    let last = keys.pop().expect("the marker key is always present");
+    keys.into_iter().rev().fold(last, |rest, key| format!("OR {key} {rest}"))
+}
+
+/// IMAP search for mail matching `criteria` with a UID greater than `after_uid`.
+pub fn search_query(after_uid: u32, criteria: &str) -> String {
+    format!("UID {}:* {criteria}", after_uid.saturating_add(1))
 }
 
 /// Returns the UIDs greater than `after_uid`, oldest first.
@@ -81,15 +97,35 @@ pub fn new_uids(found: impl IntoIterator<Item = u32>, after_uid: u32) -> Vec<u32
 
 /// Decides whether `hermes watch` shows a new message.
 ///
-/// By default only mail from a saved friend is shown; every group member is
-/// a saved friend, so this also covers groups. Other senders are skipped
-/// without output unless `show_all` is set (`--all`).
+/// - Mail from the user's own address is never shown: the window prints what
+///   the user sends as they send it.
+/// - Hermes mail is shown when it comes from a saved friend (every group
+///   member is a saved friend), or from anyone when `show_all` is set (`--all`).
+/// - Ordinary mail, such as a reply written in a mail app, is shown only when
+///   it comes from a saved friend, even with `show_all`, so the window never
+///   shows the rest of the mailbox.
 ///
 /// The check uses the From address, never the display name. Hermes does not
-/// authenticate the From address, so this filters out unwanted chat mail
-/// rather than proving who sent a message.
-pub fn should_show(message: &ChatMessage, settings: &Settings, show_all: bool) -> bool {
-    show_all || nickname_for(settings, &message.from).is_some()
+/// authenticate the From address, so this filters out unwanted mail rather
+/// than proving who sent a message.
+pub fn should_show(message: &ChatMessage, settings: &Settings, show_all: bool, own_account: &str) -> bool {
+    if base_address(&message.from) == base_address(own_account) {
+        return false;
+    }
+    let from_friend = nickname_for(settings, &message.from).is_some();
+    if message.hermes { show_all || from_friend } else { from_friend }
+}
+
+/// Decides whether `hermes inbox` lists a message.
+///
+/// Hermes mail is listed from anyone, including the user's own sent chat
+/// mail, which the inbox shows as sent lines. Ordinary mail is listed only
+/// when it comes from a saved friend; the user's own ordinary mail never is.
+pub fn shown_in_inbox(message: &ChatMessage, settings: &Settings, own_account: &str) -> bool {
+    if message.hermes {
+        return true;
+    }
+    base_address(&message.from) != base_address(own_account) && nickname_for(settings, &message.from).is_some()
 }
 
 /// Returns `line` followed by the terminal bell when `bell` is set.
@@ -125,9 +161,22 @@ mod tests {
     }
 
     #[test]
+    fn criteria_match_the_marker_or_a_friend() {
+        assert_eq!(chat_criteria(&[]), "HEADER X-Hermes-Version 1");
+        assert_eq!(
+            chat_criteria(&["bob@example.com".to_owned()]),
+            "OR HEADER X-Hermes-Version 1 FROM \"bob@example.com\""
+        );
+        assert_eq!(
+            chat_criteria(&["bob@example.com".to_owned(), "carol@example.com".to_owned()]),
+            "OR HEADER X-Hermes-Version 1 OR FROM \"bob@example.com\" FROM \"carol@example.com\""
+        );
+    }
+
+    #[test]
     fn search_starts_after_the_last_seen_uid() {
-        assert_eq!(search_query(41), "UID 42:* HEADER X-Hermes-Version 1");
-        assert_eq!(search_query(0), "UID 1:* HEADER X-Hermes-Version 1");
+        assert_eq!(search_query(41, "HEADER X-Hermes-Version 1"), "UID 42:* HEADER X-Hermes-Version 1");
+        assert_eq!(search_query(0, "FROM \"bob@example.com\""), "UID 1:* FROM \"bob@example.com\"");
     }
 
     #[test]
@@ -161,31 +210,65 @@ mod tests {
             message_id: None,
             in_reply_to: None,
             date: None,
+            hermes: true,
         }
     }
 
+    fn plain(address: &str) -> ChatMessage {
+        ChatMessage { hermes: false, ..from(address) }
+    }
+
+    const ME: &str = "alice@example.com";
+
     #[test]
     fn friends_and_group_members_are_shown() {
-        assert!(should_show(&from("bob@example.com"), &circle(), false));
-        assert!(should_show(&from("Carol+hermes@Example.com"), &circle(), false), "group member, any case or plus tag");
+        assert!(should_show(&from("bob@example.com"), &circle(), false, ME));
+        assert!(should_show(&from("Carol+hermes@Example.com"), &circle(), false, ME), "group member, any case or plus tag");
     }
 
     #[test]
     fn strangers_are_skipped_unless_all_is_set() {
-        assert!(!should_show(&from("mallory@example.com"), &circle(), false));
-        assert!(should_show(&from("mallory@example.com"), &circle(), true));
+        assert!(!should_show(&from("mallory@example.com"), &circle(), false, ME));
+        assert!(should_show(&from("mallory@example.com"), &circle(), true, ME));
     }
 
     #[test]
     fn a_display_name_matching_a_friend_does_not_count() {
         let mut spoof = from("mallory@example.com");
         spoof.from_name = Some("bob".into());
-        assert!(!should_show(&spoof, &circle(), false));
+        assert!(!should_show(&spoof, &circle(), false, ME));
     }
 
     #[test]
     fn nothing_is_shown_without_saved_friends() {
-        assert!(!should_show(&from("bob@example.com"), &Settings::default(), false));
+        assert!(!should_show(&from("bob@example.com"), &Settings::default(), false, ME));
+    }
+
+    #[test]
+    fn plain_replies_from_friends_are_shown() {
+        assert!(should_show(&plain("bob@example.com"), &circle(), false, ME));
+        assert!(should_show(&plain("bob@example.com"), &circle(), true, ME));
+    }
+
+    #[test]
+    fn plain_mail_from_strangers_is_never_shown() {
+        assert!(!should_show(&plain("newsletter@example.com"), &circle(), false, ME));
+        assert!(!should_show(&plain("newsletter@example.com"), &circle(), true, ME), "even with --all");
+    }
+
+    #[test]
+    fn own_mail_is_not_shown_in_the_window() {
+        assert!(!should_show(&from("Alice+hermes@example.com"), &circle(), true, ME), "already printed when sent");
+        assert!(!should_show(&plain(ME), &circle(), true, ME));
+    }
+
+    #[test]
+    fn inbox_lists_hermes_mail_and_plain_mail_from_friends() {
+        assert!(shown_in_inbox(&from("mallory@example.com"), &circle(), ME), "hermes mail from anyone");
+        assert!(shown_in_inbox(&from(ME), &circle(), ME), "own chat mail, shown as sent");
+        assert!(shown_in_inbox(&plain("bob@example.com"), &circle(), ME), "plain reply from a friend");
+        assert!(!shown_in_inbox(&plain("newsletter@example.com"), &circle(), ME));
+        assert!(!shown_in_inbox(&plain(ME), &circle(), ME), "own ordinary mail");
     }
 
     #[test]

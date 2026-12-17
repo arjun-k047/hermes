@@ -21,7 +21,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::config::{FALLBACK_FOLDER, HERMES_FOLDER, IMAP_HOST, IMAP_PORT, SMTP_HOST, SMTP_PORT};
-use crate::message::{self, ChatMessage, HERMES_HEADER, HERMES_VERSION, OutgoingMessage};
+use crate::message::{self, ChatMessage, OutgoingMessage};
 use crate::watch::{self, Backoff, WatchEvent};
 
 /// Upper bound for connecting, the TLS handshake and each SMTP command.
@@ -35,14 +35,16 @@ type ImapSession = async_imap::Session<TlsStream<TcpStream>>;
 pub trait Transport {
     /// Sends one chat message.
     async fn send(&self, message: &OutgoingMessage) -> Result<()>;
-    /// Returns up to `limit` of the most recent chat messages, oldest first.
-    async fn recent(&self, limit: usize) -> Result<Vec<ChatMessage>>;
-    /// Reports new chat messages to `on_event` as they arrive, reconnecting
-    /// after dropped connections, until Ctrl+C is pressed.
+    /// Returns up to `limit` of the most recent messages matching the IMAP
+    /// search `criteria` (see [`watch::chat_criteria`]), oldest first.
+    async fn recent(&self, limit: usize, criteria: &str) -> Result<Vec<ChatMessage>>;
+    /// Reports new messages matching `criteria()` to `on_event` as they
+    /// arrive, reconnecting after dropped connections, until Ctrl+C is pressed.
     ///
-    /// Returns an error only for failures that retrying cannot fix, such as
-    /// a rejected login.
-    async fn watch(&self, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()>;
+    /// `criteria` is called before every search, so changes to the friends
+    /// list take effect without reconnecting. Returns an error only for
+    /// failures that retrying cannot fix, such as a rejected login.
+    async fn watch(&self, criteria: &dyn Fn() -> String, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()>;
 }
 
 /// Gmail over IMAP and SMTP, signed in with an app password.
@@ -109,27 +111,28 @@ impl GmailTransport {
     async fn watch_session(
         &self,
         mut session: ImapSession,
+        criteria: &dyn Fn() -> String,
         last_seen: &mut Option<u32>,
         backoff: &mut Backoff,
         on_event: &mut dyn FnMut(WatchEvent<'_>),
     ) -> Result<Infallible> {
         let folder = open_folder(&mut session).await?;
         backoff.reset();
-        on_event(WatchEvent::Connected { folder });
+        on_event(WatchEvent::Connected { folder: &folder });
 
         // The first connection starts after the newest existing chat mail;
         // after a reconnect, messages that arrived meanwhile are caught up.
         let mut after = match *last_seen {
             Some(uid) => uid,
             None => {
-                let existing = search_uids(&mut session, &format!("HEADER {HERMES_HEADER} {HERMES_VERSION}")).await?;
+                let existing = search_uids(&mut session, &criteria()).await?;
                 existing.last().copied().unwrap_or(0)
             }
         };
         *last_seen = Some(after);
 
         loop {
-            let found = search_uids(&mut session, &watch::search_query(after)).await?;
+            let found = search_uids(&mut session, &watch::search_query(after, &criteria())).await?;
             let uids = watch::new_uids(found, after);
             for (_, message) in fetch_messages(&mut session, &uids).await? {
                 on_event(WatchEvent::Message(&message));
@@ -173,16 +176,35 @@ fn tls_connector() -> Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-/// Opens the Hermes folder read-only, or the inbox if the Hermes label does
-/// not exist yet, and returns the name of the folder opened.
+/// Opens, read-only, the folder Hermes reads from and returns its name.
+///
+/// The first choice is the folder holding all of the user's mail, which
+/// Gmail names "All Mail" and marks with the RFC 6154 `\All` attribute. Chat
+/// mail filed under the Hermes label and replies that arrived in the inbox
+/// are both there. Accounts without such a folder (or with it hidden from
+/// IMAP) fall back to the Hermes label, then the inbox.
 ///
 /// EXAMINE opens a folder read-only, so reading never marks mail as read.
-async fn open_folder(session: &mut ImapSession) -> Result<&'static str> {
+async fn open_folder(session: &mut ImapSession) -> Result<String> {
+    if let Some(all_mail) = find_all_mail(session).await
+        && session.examine(&all_mail).await.is_ok()
+    {
+        return Ok(all_mail);
+    }
     if session.examine(HERMES_FOLDER).await.is_ok() {
-        return Ok(HERMES_FOLDER);
+        return Ok(HERMES_FOLDER.to_owned());
     }
     session.examine(FALLBACK_FOLDER).await.context("could not open the inbox")?;
-    Ok(FALLBACK_FOLDER)
+    Ok(FALLBACK_FOLDER.to_owned())
+}
+
+/// Returns the name of the folder marked `\All`, if the server lists one.
+async fn find_all_mail(session: &mut ImapSession) -> Option<String> {
+    let names: Vec<async_imap::types::Name> = session.list(Some(""), Some("*")).await.ok()?.try_collect().await.ok()?;
+    names
+        .iter()
+        .find(|name| name.attributes().iter().any(|attribute| matches!(attribute, async_imap::types::NameAttribute::All)))
+        .map(|name| name.name().to_owned())
 }
 
 /// Runs a UID SEARCH and returns the matching UIDs, oldest first.
@@ -237,10 +259,10 @@ impl Transport for GmailTransport {
         Ok(())
     }
 
-    async fn recent(&self, limit: usize) -> Result<Vec<ChatMessage>> {
+    async fn recent(&self, limit: usize, criteria: &str) -> Result<Vec<ChatMessage>> {
         let mut session = self.open_session().await?;
         open_folder(&mut session).await?;
-        let uids = search_uids(&mut session, &format!("HEADER {HERMES_HEADER} {HERMES_VERSION}")).await?;
+        let uids = search_uids(&mut session, criteria).await?;
         let wanted = &uids[uids.len().saturating_sub(limit)..];
         let messages = fetch_messages(&mut session, wanted).await?;
         // Logging out is a courtesy; a failure here does not affect the result.
@@ -248,7 +270,7 @@ impl Transport for GmailTransport {
         Ok(messages.into_iter().map(|(_, message)| message).collect())
     }
 
-    async fn watch(&self, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
+    async fn watch(&self, criteria: &dyn Fn() -> String, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
         let mut backoff = Backoff::new();
@@ -264,7 +286,7 @@ impl Transport for GmailTransport {
                     Err(OpenError::Network(error)) => error,
                     Ok(session) => tokio::select! {
                         _ = &mut ctrl_c => return Ok(()),
-                        ended = self.watch_session(session, &mut last_seen, &mut backoff, on_event) => match ended {
+                        ended = self.watch_session(session, criteria, &mut last_seen, &mut backoff, on_event) => match ended {
                             Err(error) => error,
                         },
                     },

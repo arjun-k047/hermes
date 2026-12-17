@@ -25,8 +25,24 @@ All notable changes to Hermes are listed here. The format follows
   `/quit`. Friends and groups added in the window are saved and take effect
   immediately.
 
+### Fixed
+
+- Replies written in Gmail or another mail app now appear in `hermes watch`
+  and `hermes inbox`. Previously Hermes only looked for mail carrying its
+  `X-Hermes-Version` header in the `Hermes` label, and chat mail had no
+  `Reply-To`, so a plain reply went to the sender's plain address without the
+  header and was never shown.
+  - Chat mail sets `Reply-To` to the sender's `+hermes` address.
+  - Hermes reads Gmail's "All Mail" folder (found by its `\All` attribute),
+    falling back to the `Hermes` label, then `INBOX`.
+  - Ordinary mail from saved friends is shown alongside Hermes mail, with
+    quoted history removed; ordinary mail from anyone else is never shown,
+    even with `--all`.
+
 ### Changed
 
+- `hermes inbox` lists your own chat mail as sent lines, so the conversation
+  reads in order.
 - `hermes add` and `hermes group` share their save logic with `/add` and
   `/group`: the settings file is written before the change is applied in
   memory, so a failed save leaves everything as it was.
