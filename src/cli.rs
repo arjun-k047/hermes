@@ -43,6 +43,13 @@ pub enum Command {
         #[arg(long, short = 'n', default_value_t = 20)]
         limit: usize,
     },
+    /// Remove an address's saved app password, and its default-account setting if it is the default.
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Address whose saved app password should be removed.
+        #[arg(value_name = "ADDRESS")]
+        address: String,
+    },
 }
 
 impl Command {
@@ -143,6 +150,14 @@ mod tests {
     fn send_requires_recipient_and_message() {
         assert!(Cli::try_parse_from(["hermes", "send", "bob@example.com"]).is_err());
         assert!(Cli::try_parse_from(["hermes", "s"]).is_err());
+    }
+
+    #[test]
+    fn parses_remove_and_its_alias() {
+        let expected = Command::Remove { address: "alice@example.com".into() };
+        assert_eq!(parse(&["hermes", "remove", "alice@example.com"]).command, expected);
+        assert_eq!(parse(&["hermes", "rm", "alice@example.com"]).command, expected);
+        assert!(Cli::try_parse_from(["hermes", "rm"]).is_err());
     }
 
     #[test]

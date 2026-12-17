@@ -28,9 +28,12 @@ hermes s friend@example.com hello there
 
 # Show the 20 most recent chat messages (-n to change the count)
 hermes i
+
+# Remove an address's saved app password (and its default-account setting)
+hermes rm you@example.com
 ```
 
-`s` and `i` are short for `send` and `inbox`. Recipients need a full address; a plain address is sent to its `+hermes` form.
+`s`, `i` and `rm` are short for `send`, `inbox` and `remove`. `hermes remove` deletes the address's app password from the system keyring and, if that address is the saved default account, clears the default; it reports what it removed, or that nothing was saved for the address. Recipients need a full address; a plain address is sent to its `+hermes` form.
 
 `hermes setup` stores only the account address in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). To use another account for one command, pass `--account` before the recipient, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
 

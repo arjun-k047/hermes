@@ -33,8 +33,20 @@ pub fn load(entry: &Entry, account: &str) -> Result<String> {
     match entry.get_password() {
         Ok(password) => Ok(password),
         Err(keyring::Error::NoEntry) => {
-            bail!("no app password saved for {account}; run `hermes setup --account {account}` first")
+            bail!("no app password saved for {account}; run `hermes setup {account}` first")
         }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Deletes the app password held in `entry`.
+///
+/// Returns `true` if a password was deleted and `false` if none was saved,
+/// so callers can report either case without treating it as an error.
+pub fn remove(entry: &Entry) -> Result<bool> {
+    match entry.delete_credential() {
+        Ok(()) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
@@ -67,6 +79,20 @@ mod tests {
         let entry = mock_entry("nobody@example.com");
         let error = load(&entry, "nobody@example.com").unwrap_err().to_string();
         assert!(error.contains("hermes setup"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn remove_deletes_a_saved_password() {
+        let entry = mock_entry("alice@example.com");
+        store(&entry, "abcdefghijklmnop").unwrap();
+        assert!(remove(&entry).unwrap());
+        assert!(load(&entry, "alice@example.com").is_err());
+    }
+
+    #[test]
+    fn remove_reports_when_nothing_was_saved() {
+        let entry = mock_entry("nobody@example.com");
+        assert!(!remove(&entry).unwrap());
     }
 
     #[test]

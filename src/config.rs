@@ -108,6 +108,21 @@ pub fn write_saved_account(path: &Path, account: &str) -> Result<()> {
     fs::write(path, contents).with_context(|| format!("could not write {}", path.display()))
 }
 
+/// Clears the saved default account if it is `address`, compared without regard to case.
+///
+/// The settings file holds only the default account, so clearing it deletes
+/// the file. Returns `true` if the default was cleared and `false` if no
+/// default is saved or it is a different address.
+pub fn clear_saved_account_if(path: &Path, address: &str) -> Result<bool> {
+    match read_saved_account(path)? {
+        Some(saved) if saved.eq_ignore_ascii_case(address.trim()) => {
+            fs::remove_file(path).with_context(|| format!("could not remove {}", path.display()))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Extracts the `account = "..."` value from the settings file contents.
 fn parse_account(contents: &str) -> Option<String> {
     contents.lines().find_map(|line| {
@@ -173,6 +188,33 @@ mod tests {
         assert_eq!(parse_account("# account = \"x@example.com\"\n"), None);
         assert_eq!(parse_account("other = 1\n"), None);
         assert_eq!(parse_account("account = \"\"\n"), None);
+    }
+
+    #[test]
+    fn clearing_matching_default_removes_it() {
+        let dir = temp_dir("clear-match");
+        let path = dir.join(CONFIG_FILE);
+        write_saved_account(&path, "alice@example.com").unwrap();
+        assert!(clear_saved_account_if(&path, "Alice@Example.com").unwrap());
+        assert_eq!(read_saved_account(&path).unwrap(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_other_address_keeps_default() {
+        let dir = temp_dir("clear-other");
+        let path = dir.join(CONFIG_FILE);
+        write_saved_account(&path, "alice@example.com").unwrap();
+        assert!(!clear_saved_account_if(&path, "bob@example.com").unwrap());
+        assert_eq!(read_saved_account(&path).unwrap().as_deref(), Some("alice@example.com"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_without_config_does_nothing() {
+        let dir = temp_dir("clear-missing");
+        assert!(!clear_saved_account_if(&dir.join(CONFIG_FILE), "alice@example.com").unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
