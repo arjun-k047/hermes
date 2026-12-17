@@ -9,7 +9,7 @@ use crate::config;
 #[derive(Debug, Parser)]
 #[command(name = "hermes", version, about)]
 pub struct Cli {
-    /// Your Gmail address. Overrides the account saved by `hermes setup`;
+    /// Your email address. Overrides the account saved by `hermes setup`;
     /// can also be set with the HERMES_ACCOUNT variable.
     #[arg(long, short = 'a', env = "HERMES_ACCOUNT", global = true)]
     pub account: Option<String>,
