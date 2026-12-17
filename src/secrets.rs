@@ -1,12 +1,15 @@
-//! App-password storage in the operating system keyring.
+//! Secret storage in the operating system keyring: the Gmail app password
+//! and the Firebase refresh token, each under its own service name.
 //!
-//! The password lives only in the keyring (Windows Credential Manager or the
-//! Secret Service on Linux). It is never written to a file or printed.
+//! Both live only in the keyring (Windows Credential Manager or the Secret
+//! Service on Linux). They are never written to a file or printed. The
+//! Firebase password itself is not stored at all: signing in once gives a
+//! refresh token, which is what Hermes keeps.
 
 use anyhow::{Result, bail};
 use keyring::Entry;
 
-use crate::config::KEYRING_SERVICE;
+use crate::config::{FIREBASE_KEYRING_SERVICE, KEYRING_SERVICE};
 
 /// Removes the spaces Google shows inside a 16-character app password.
 pub fn normalize_app_password(input: &str) -> String {
@@ -28,13 +31,26 @@ pub fn store(entry: &Entry, password: &str) -> Result<()> {
     Ok(())
 }
 
-/// Loads the app password from `entry`, with a clear message when none is saved.
-pub fn load(entry: &Entry, account: &str) -> Result<String> {
+/// Returns the keyring entry that holds the Firebase refresh token for `account`.
+pub fn firebase_entry_for(account: &str) -> Result<Entry> {
+    Ok(Entry::new(FIREBASE_KEYRING_SERVICE, account)?)
+}
+
+/// Stores a Firebase refresh token in `entry`.
+pub fn store_token(entry: &Entry, token: &str) -> Result<()> {
+    if token.trim().is_empty() {
+        bail!("Firebase returned an empty refresh token");
+    }
+    entry.set_password(token.trim())?;
+    Ok(())
+}
+
+/// Loads the secret held in `entry` (an app password or a refresh token),
+/// or `None` if none is saved.
+pub fn load_optional(entry: &Entry) -> Result<Option<String>> {
     match entry.get_password() {
-        Ok(password) => Ok(password),
-        Err(keyring::Error::NoEntry) => {
-            bail!("no app password saved for {account}; run `hermes setup {account}` first")
-        }
+        Ok(token) => Ok(Some(token)),
+        Err(keyring::Error::NoEntry) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -71,14 +87,13 @@ mod tests {
     fn stored_password_can_be_read_back() {
         let entry = mock_entry("alice@example.com");
         store(&entry, "abcd efgh ijkl mnop").unwrap();
-        assert_eq!(load(&entry, "alice@example.com").unwrap(), "abcdefghijklmnop");
+        assert_eq!(load_optional(&entry).unwrap().as_deref(), Some("abcdefghijklmnop"));
     }
 
     #[test]
-    fn missing_password_gives_setup_hint() {
+    fn missing_password_reads_as_none() {
         let entry = mock_entry("nobody@example.com");
-        let error = load(&entry, "nobody@example.com").unwrap_err().to_string();
-        assert!(error.contains("hermes setup"), "unexpected error: {error}");
+        assert_eq!(load_optional(&entry).unwrap(), None);
     }
 
     #[test]
@@ -86,13 +101,23 @@ mod tests {
         let entry = mock_entry("alice@example.com");
         store(&entry, "abcdefghijklmnop").unwrap();
         assert!(remove(&entry).unwrap());
-        assert!(load(&entry, "alice@example.com").is_err());
+        assert_eq!(load_optional(&entry).unwrap(), None);
     }
 
     #[test]
     fn remove_reports_when_nothing_was_saved() {
         let entry = mock_entry("nobody@example.com");
         assert!(!remove(&entry).unwrap());
+    }
+
+    #[test]
+    fn firebase_tokens_are_kept_apart_from_app_passwords() {
+        set_default_credential_builder(mock::default_credential_builder());
+        let token_entry = firebase_entry_for("alice@example.com").unwrap();
+        assert_eq!(load_optional(&token_entry).unwrap(), None);
+        store_token(&token_entry, " refresh-token ").unwrap();
+        assert_eq!(load_optional(&token_entry).unwrap().as_deref(), Some("refresh-token"));
+        assert!(store_token(&token_entry, "  ").is_err());
     }
 
     #[test]

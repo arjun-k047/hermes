@@ -20,14 +20,20 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
-    /// Save your app password in the system keyring and remember your address and nickname.
+    /// Set up your account: sign in to Hermes on Firebase (--firebase), or save
+    /// a Gmail app password in the system keyring. Also remembers your address
+    /// and nickname.
     Setup {
-        /// Your Gmail address, for example you@example.com.
+        /// Your email address, for example you@example.com.
         #[arg(value_name = "ADDRESS")]
         address: Option<String>,
         /// Nickname shown to the people you chat with. Asked for if not given.
         #[arg(long)]
         name: Option<String>,
+        /// Sign up or sign in to Hermes on Firebase with a Hermes password,
+        /// instead of saving a Gmail app password.
+        #[arg(long)]
+        firebase: bool,
     },
     /// Send one chat message; the rest of the line is the message.
     #[command(visible_alias = "s")]
@@ -187,12 +193,16 @@ mod tests {
     #[test]
     fn setup_takes_address_and_optional_name() {
         let cli = parse(&["hermes", "setup", "alice@example.com"]);
-        assert_eq!(cli.command, Command::Setup { address: Some("alice@example.com".into()), name: None });
+        assert_eq!(cli.command, Command::Setup { address: Some("alice@example.com".into()), name: None, firebase: false });
         assert_eq!(cli.resolve_account(None).unwrap(), "alice@example.com");
         let named = parse(&["hermes", "setup", "alice@example.com", "--name", "Alice Liddell"]);
         assert_eq!(
             named.command,
-            Command::Setup { address: Some("alice@example.com".into()), name: Some("Alice Liddell".into()) }
+            Command::Setup { address: Some("alice@example.com".into()), name: Some("Alice Liddell".into()), firebase: false }
+        );
+        assert_eq!(
+            parse(&["hermes", "setup", "alice@example.com", "--firebase"]).command,
+            Command::Setup { address: Some("alice@example.com".into()), name: None, firebase: true }
         );
     }
 

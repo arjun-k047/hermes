@@ -1,0 +1,229 @@
+//! Choosing how each message travels: Firebase or Gmail.
+//!
+//! An account can use Firebase (after `hermes setup --firebase`), Gmail
+//! (after `hermes setup` with an app password), or both. [`Carrier`] holds
+//! whichever are set up and routes every message: recipients who use Hermes
+//! on Firebase get it there, everyone else by Gmail. Reading and watching
+//! combine both, so the rest of Hermes sees one stream of chat messages.
+
+use std::cell::RefCell;
+
+use anyhow::{Result, bail};
+
+use crate::cloud::Cloud;
+use crate::config::{Settings, base_address};
+use crate::contacts;
+use crate::firebase;
+use crate::message::{ChatMessage, Kind, OutgoingMessage};
+use crate::secrets;
+use crate::transport::{GmailTransport, Transport};
+use crate::watch::WatchEvent;
+
+/// The ways an account can send and receive.
+pub struct Carrier {
+    pub cloud: Option<Cloud>,
+    pub gmail: Option<GmailTransport>,
+}
+
+/// Where a message went.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    /// Recipients reached through Firebase.
+    pub firebase: Vec<String>,
+    /// Recipients reached by Gmail.
+    pub gmail: Vec<String>,
+}
+
+impl Carrier {
+    /// Opens whatever `account` has set up: Firebase when it has signed in
+    /// and the project is known, Gmail when an app password is saved.
+    pub fn open(account: &str, settings: &Settings) -> Result<Self> {
+        let cloud = match settings.firebase_uid() {
+            Some(uid) => {
+                let section = settings.firebase.as_ref();
+                let Some(config) = firebase::resolve_config(
+                    section.and_then(|firebase| firebase.api_key.as_deref()),
+                    section.and_then(|firebase| firebase.database_url.as_deref()),
+                    (firebase::BUILT_IN_API_KEY, firebase::BUILT_IN_DATABASE_URL),
+                ) else {
+                    bail!(
+                        "this account signed in to Firebase, but this copy of Hermes does not know the Firebase \
+                         project; add api_key and database_url under [firebase] in the settings file"
+                    );
+                };
+                Cloud::open(config?, account, uid)?
+            }
+            None => None,
+        };
+        let gmail = secrets::load_optional(&secrets::entry_for(account)?)?
+            .map(|password| GmailTransport::new(account, password));
+        if cloud.is_none() && gmail.is_none() {
+            bail!(
+                "nothing is set up for {account}; run `hermes setup --firebase {account}` to use Firebase, \
+                 or `hermes setup {account}` to use Gmail"
+            );
+        }
+        Ok(Self { cloud, gmail })
+    }
+
+    /// Sends `message` to everyone in its `to` list, through Firebase where
+    /// the recipient uses it and by Gmail otherwise.
+    ///
+    /// Recipients who cannot be reached either way are named in the error.
+    /// When both routes are used and one fails, the other may already have
+    /// delivered.
+    pub async fn send(&self, message: &OutgoingMessage) -> Result<Delivery> {
+        let mut on_firebase: Vec<(String, String)> = Vec::new();
+        let mut by_mail: Vec<String> = Vec::new();
+        for address in &message.to {
+            match &self.cloud {
+                Some(cloud) => match cloud.uid_for(address).await? {
+                    Some(uid) => on_firebase.push((address.clone(), uid)),
+                    None => by_mail.push(address.clone()),
+                },
+                None => by_mail.push(address.clone()),
+            }
+        }
+        if !by_mail.is_empty() && self.gmail.is_none() {
+            let names: Vec<String> = by_mail.iter().map(|address| base_address(address)).collect();
+            bail!(
+                "{} not on Hermes yet and Gmail is not set up for you, so nothing was sent; send them the \
+                 line `hermes invite` prints by any other app, or set up Gmail with `hermes setup`",
+                names.join(", ") + if names.len() == 1 { " is" } else { " are" }
+            );
+        }
+        let mut delivery = Delivery::default();
+        if let Some(cloud) = &self.cloud
+            && !on_firebase.is_empty()
+        {
+            let uids: Vec<String> = on_firebase.iter().map(|(_, uid)| uid.clone()).collect();
+            cloud.send(message, &uids).await?;
+            delivery.firebase = on_firebase.into_iter().map(|(address, _)| address).collect();
+        }
+        if let Some(gmail) = &self.gmail
+            && !by_mail.is_empty()
+        {
+            gmail.send(&OutgoingMessage { to: by_mail.clone(), ..message.clone() }).await?;
+            delivery.gmail = by_mail;
+        }
+        Ok(delivery)
+    }
+
+    /// Records `address` as accepted on Firebase, when Firebase is set up
+    /// and they use it. Returns whether they were found there.
+    pub async fn accept_contact(&self, address: &str) -> Result<bool> {
+        let Some(cloud) = &self.cloud else { return Ok(false) };
+        match cloud.uid_for(address).await? {
+            Some(uid) => {
+                cloud.accept_contact(&uid).await?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Records every saved friend who uses Firebase as accepted there.
+    pub async fn sync_contacts(&self, settings: &Settings) -> Result<usize> {
+        match &self.cloud {
+            Some(cloud) => cloud.sync_contacts(&contacts::friend_addresses(settings)).await,
+            None => Ok(0),
+        }
+    }
+
+    /// Up to `limit` of the newest chat messages from both routes, oldest
+    /// first. `criteria` is the Gmail search (see [`crate::watch::chat_criteria`]).
+    pub async fn recent(&self, limit: usize, criteria: &str) -> Result<Vec<ChatMessage>> {
+        let mut messages = Vec::new();
+        if let Some(cloud) = &self.cloud {
+            messages.extend(cloud.recent(limit).await?);
+        }
+        if let Some(gmail) = &self.gmail {
+            messages.extend(gmail.recent(limit, criteria).await?);
+        }
+        Ok(newest(messages, limit))
+    }
+
+    /// Up to `limit` of the newest invitations from both routes, oldest first.
+    pub async fn invitations(&self, limit: usize) -> Result<Vec<ChatMessage>> {
+        let mut messages = Vec::new();
+        if let Some(cloud) = &self.cloud {
+            messages.extend(cloud.recent(limit).await?.into_iter().filter(|message| message.kind == Kind::Invite));
+        }
+        if let Some(gmail) = &self.gmail {
+            let criteria = format!("HEADER {} invite", crate::message::KIND_HEADER);
+            messages.extend(gmail.recent(limit, &criteria).await?);
+        }
+        Ok(newest(messages, limit))
+    }
+
+    /// Watches every route at once, reporting to `on_event`, until Ctrl+C or
+    /// an error that retrying cannot fix. `criteria` is rebuilt before each
+    /// Gmail search, as in [`Transport::watch`].
+    pub async fn watch(&self, criteria: &dyn Fn() -> String, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
+        // Both watchers run on this thread and call `on_event` without
+        // awaiting inside it, so the borrows below never overlap.
+        let shared = RefCell::new(on_event);
+        let mut from_cloud = |event: WatchEvent<'_>| (shared.borrow_mut())(event);
+        let mut from_gmail = |event: WatchEvent<'_>| (shared.borrow_mut())(event);
+        match (&self.cloud, &self.gmail) {
+            (Some(cloud), Some(gmail)) => tokio::select! {
+                watched = cloud.watch(&mut from_cloud) => watched,
+                watched = gmail.watch(criteria, &mut from_gmail) => watched,
+            },
+            (Some(cloud), None) => cloud.watch(&mut from_cloud).await,
+            (None, Some(gmail)) => gmail.watch(criteria, &mut from_gmail).await,
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+/// Keeps the `limit` newest of `messages`, sorted oldest first by their date.
+/// Messages without a readable date sort first.
+fn newest(mut messages: Vec<ChatMessage>, limit: usize) -> Vec<ChatMessage> {
+    messages.sort_by_key(timestamp);
+    let skip = messages.len().saturating_sub(limit);
+    messages.into_iter().skip(skip).collect()
+}
+
+/// Seconds since 1970 of a message's date, which may carry any time zone.
+fn timestamp(message: &ChatMessage) -> i64 {
+    message
+        .date
+        .as_deref()
+        .and_then(mail_parser::DateTime::parse_rfc3339)
+        .map_or(i64::MIN, |date| date.to_timestamp())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(date: Option<&str>, body: &str) -> ChatMessage {
+        ChatMessage {
+            from: "bob@example.com".into(),
+            from_name: None,
+            to: vec![],
+            group: None,
+            body: body.into(),
+            message_id: None,
+            in_reply_to: None,
+            date: date.map(str::to_owned),
+            hermes: true,
+            kind: Kind::Chat,
+        }
+    }
+
+    #[test]
+    fn messages_from_both_routes_are_ordered_by_time_across_zones() {
+        let messages = vec![
+            at(Some("2026-12-17T15:30:00+05:30"), "mail, 10:00 UTC"),
+            at(Some("2026-12-17T09:59:00Z"), "firebase, 09:59 UTC"),
+            at(None, "undated"),
+            at(Some("2026-12-17T10:01:00Z"), "firebase, 10:01 UTC"),
+        ];
+        let bodies: Vec<String> = newest(messages.clone(), 10).into_iter().map(|message| message.body).collect();
+        assert_eq!(bodies, vec!["undated", "firebase, 09:59 UTC", "mail, 10:00 UTC", "firebase, 10:01 UTC"]);
+        let last_two: Vec<String> = newest(messages, 2).into_iter().map(|message| message.body).collect();
+        assert_eq!(last_two, vec!["mail, 10:00 UTC", "firebase, 10:01 UTC"]);
+    }
+}

@@ -15,11 +15,10 @@
 //!   into an inbox only from someone its owner has accepted, except
 //!   invitations, which become chat requests as with Gmail.
 //!
-//! This module holds address keys, push IDs, request URLs, the message
-//! format and the event-stream parser. The HTTP client that uses them is
-//! added once the Firebase project exists.
-
-#![cfg_attr(not(test), allow(dead_code))]
+//! This module holds what needs no network: address keys, push IDs, request
+//! URLs and bodies, replies and errors of Firebase Authentication, the
+//! message format and the event-stream parser. [`crate::cloud`] sends the
+//! requests.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -27,6 +26,12 @@ use serde_json::{Map, Value, json};
 
 use crate::config::base_address;
 use crate::message::{ChatMessage, Kind};
+
+/// Web API key built into this binary, if it was built with one
+/// (`HERMES_FIREBASE_API_KEY` at build time); the settings file overrides it.
+pub const BUILT_IN_API_KEY: Option<&str> = option_env!("HERMES_FIREBASE_API_KEY");
+/// Realtime Database URL built into this binary, like [`BUILT_IN_API_KEY`].
+pub const BUILT_IN_DATABASE_URL: Option<&str> = option_env!("HERMES_FIREBASE_DATABASE_URL");
 
 /// Firebase Authentication REST endpoints, under Google's Identity Toolkit API.
 const AUTH_BASE: &str = "https://identitytoolkit.googleapis.com/v1/accounts";
@@ -102,7 +107,192 @@ impl FirebaseConfig {
     pub fn data_url(&self, path: &str, id_token: &str) -> String {
         format!("{}/{}.json?auth={id_token}", self.database_url, path.trim_matches('/'))
     }
+
+    /// Like [`FirebaseConfig::data_url`], for a location whose children are
+    /// ordered by key (push IDs sort by time) and limited by `query`.
+    pub fn query_url(&self, path: &str, id_token: &str, query: &KeyQuery) -> String {
+        let mut url = format!("{}&orderBy=%22%24key%22", self.data_url(path, id_token));
+        if let Some(start) = &query.start_at {
+            url.push_str(&format!("&startAt=%22{}%22", percent_encode(start)));
+        }
+        if let Some(count) = query.limit_to_last {
+            url.push_str(&format!("&limitToLast={count}"));
+        }
+        url
+    }
 }
+
+/// Which children of a location to read, by key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyQuery {
+    /// Only children whose key is this one or later.
+    pub start_at: Option<String>,
+    /// Only the last this many children.
+    pub limit_to_last: Option<usize>,
+}
+
+/// Returns the Firebase settings to use: values from the settings file, or
+/// else the ones built into the binary. `None` when neither gives both.
+pub fn resolve_config(
+    api_key: Option<&str>,
+    database_url: Option<&str>,
+    built_in: (Option<&str>, Option<&str>),
+) -> Option<Result<FirebaseConfig>> {
+    let api_key = api_key.or(built_in.0).filter(|key| !key.trim().is_empty())?;
+    let database_url = database_url.or(built_in.1).filter(|url| !url.trim().is_empty())?;
+    Some(FirebaseConfig::new(api_key, database_url))
+}
+
+/// Percent-encodes everything but unreserved URL characters.
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// Body of a sign-up or password sign-in request.
+pub fn credentials_body(email: &str, password: &str) -> Value {
+    json!({ "email": email, "password": password, "returnSecureToken": true })
+}
+
+/// Body of a request for a verification email to the signed-in user.
+pub fn verification_body(id_token: &str) -> Value {
+    json!({ "requestType": "VERIFY_EMAIL", "idToken": id_token })
+}
+
+/// Body of a request for a password-reset email.
+pub fn password_reset_body(email: &str) -> Value {
+    json!({ "requestType": "PASSWORD_RESET", "email": email })
+}
+
+/// Body of an account lookup for the signed-in user.
+pub fn lookup_body(id_token: &str) -> Value {
+    json!({ "idToken": id_token })
+}
+
+/// Form body that exchanges a refresh token for a new ID token.
+pub fn refresh_form(refresh_token: &str) -> String {
+    format!("grant_type=refresh_token&refresh_token={}", percent_encode(refresh_token))
+}
+
+/// Tokens returned when signing in, signing up or refreshing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tokens {
+    /// The user ID.
+    pub uid: String,
+    /// Proves who the user is to the database; expires after `expires_in` seconds.
+    pub id_token: String,
+    /// Gets new ID tokens; kept in the keyring.
+    pub refresh_token: String,
+    pub expires_in: u64,
+}
+
+/// Reads the reply to a sign-up or sign-in request.
+pub fn parse_sign_in(body: &str) -> Result<Tokens> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reply {
+        local_id: String,
+        id_token: String,
+        refresh_token: String,
+        expires_in: String,
+    }
+    let reply: Reply = serde_json::from_str(body)?;
+    Ok(Tokens {
+        uid: reply.local_id,
+        id_token: reply.id_token,
+        refresh_token: reply.refresh_token,
+        expires_in: reply.expires_in.parse()?,
+    })
+}
+
+/// Reads the reply to a token refresh, which uses different field names.
+pub fn parse_refresh(body: &str) -> Result<Tokens> {
+    #[derive(Deserialize)]
+    struct Reply {
+        user_id: String,
+        id_token: String,
+        refresh_token: String,
+        expires_in: String,
+    }
+    let reply: Reply = serde_json::from_str(body)?;
+    Ok(Tokens {
+        uid: reply.user_id,
+        id_token: reply.id_token,
+        refresh_token: reply.refresh_token,
+        expires_in: reply.expires_in.parse()?,
+    })
+}
+
+/// Reads whether the signed-in user's email is verified from a lookup reply.
+pub fn parse_email_verified(body: &str) -> Result<bool> {
+    let reply: Value = serde_json::from_str(body)?;
+    Ok(reply["users"][0]["emailVerified"].as_bool().unwrap_or(false))
+}
+
+/// A Firebase Authentication error, from the `error.message` of a failed reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthError {
+    /// Signing up with an address that already has an account.
+    EmailExists,
+    /// Wrong password, or no account for the address.
+    BadCredentials,
+    /// The password is too short.
+    WeakPassword,
+    /// Email and password sign-in is not turned on for the project.
+    SignInOff,
+    /// Too many attempts; Firebase blocks the address for a while.
+    TooManyAttempts,
+    /// The refresh token was revoked or the account changed; sign in again.
+    SignInAgain,
+    /// The account was disabled in the Firebase console.
+    Disabled,
+    /// Anything else, with Firebase's code.
+    Other(String),
+}
+
+impl AuthError {
+    /// Reads the error from the body of a failed reply.
+    pub fn from_reply(body: &str) -> AuthError {
+        let code = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|reply| reply["error"]["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "UNKNOWN".to_owned());
+        // Some codes carry details after a colon, for example WEAK_PASSWORD.
+        let name = code.split([' ', ':']).next().unwrap_or_default();
+        match name {
+            "EMAIL_EXISTS" => AuthError::EmailExists,
+            "EMAIL_NOT_FOUND" | "INVALID_PASSWORD" | "INVALID_LOGIN_CREDENTIALS" => AuthError::BadCredentials,
+            "WEAK_PASSWORD" => AuthError::WeakPassword,
+            "OPERATION_NOT_ALLOWED" | "PASSWORD_LOGIN_DISABLED" => AuthError::SignInOff,
+            "TOO_MANY_ATTEMPTS_TRY_LATER" => AuthError::TooManyAttempts,
+            "TOKEN_EXPIRED" | "INVALID_REFRESH_TOKEN" | "USER_NOT_FOUND" | "INVALID_ID_TOKEN" => AuthError::SignInAgain,
+            "USER_DISABLED" => AuthError::Disabled,
+            _ => AuthError::Other(code),
+        }
+    }
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            AuthError::EmailExists => "this address already has a Hermes account",
+            AuthError::BadCredentials => "wrong address or Hermes password",
+            AuthError::WeakPassword => "the password is too weak; use at least 6 characters",
+            AuthError::SignInOff => "email and password sign-in is turned off for the Hermes Firebase project",
+            AuthError::TooManyAttempts => "too many attempts; wait a while and try again",
+            AuthError::SignInAgain => "the saved sign-in is no longer valid; run `hermes setup --firebase` again",
+            AuthError::Disabled => "this Hermes account has been disabled",
+            AuthError::Other(code) => return write!(f, "Firebase Authentication refused the request ({code})"),
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for AuthError {}
 
 /// Returns the database key for an address: the address without a plus tag,
 /// in lower case, with `.` written as `,` (keys may not contain `.`).
@@ -468,6 +658,81 @@ mod tests {
         assert_eq!(stream_change(&event("cancel", Value::Null)).unwrap(), StreamChange::Cancelled);
         assert_eq!(stream_change(&event("auth_revoked", json!("expired"))).unwrap(), StreamChange::AuthRevoked);
         assert!(stream_change(&SseEvent { event: "put".into(), data: "not json".into() }).is_err());
+    }
+
+    #[test]
+    fn queries_order_by_key_and_encode_their_values() {
+        let config = config();
+        let query = KeyQuery { start_at: Some("-Nab_c".into()), limit_to_last: Some(20) };
+        assert_eq!(
+            config.query_url("inbox/u1", "T", &query),
+            "https://hermes-chat-default-rtdb.asia-southeast1.firebasedatabase.app/inbox/u1.json?auth=T\
+             &orderBy=%22%24key%22&startAt=%22-Nab_c%22&limitToLast=20"
+        );
+        let last = KeyQuery { start_at: None, limit_to_last: Some(1) };
+        assert!(config.query_url("inbox/u1", "T", &last).ends_with("orderBy=%22%24key%22&limitToLast=1"));
+        assert_eq!(percent_encode("a b\"/+"), "a%20b%22%2F%2B");
+    }
+
+    #[test]
+    fn settings_override_the_built_in_values() {
+        const URL: &str = "https://x-default-rtdb.asia-southeast1.firebasedatabase.app";
+        let built_in = (Some("BuiltInKey"), Some(URL));
+        assert_eq!(resolve_config(None, None, built_in).unwrap().unwrap().api_key, "BuiltInKey");
+        assert_eq!(resolve_config(Some("Mine"), None, built_in).unwrap().unwrap().api_key, "Mine");
+        assert!(resolve_config(None, None, (None, None)).is_none(), "no Firebase at all");
+        assert!(resolve_config(Some("Mine"), None, (None, None)).is_none(), "both values are needed");
+        assert!(resolve_config(Some("Mine"), Some("http://insecure.firebaseio.com"), (None, None)).unwrap().is_err());
+    }
+
+    #[test]
+    fn auth_request_bodies() {
+        assert_eq!(
+            credentials_body("a@example.com", "pw"),
+            json!({ "email": "a@example.com", "password": "pw", "returnSecureToken": true })
+        );
+        assert_eq!(verification_body("T"), json!({ "requestType": "VERIFY_EMAIL", "idToken": "T" }));
+        assert_eq!(
+            password_reset_body("a@example.com"),
+            json!({ "requestType": "PASSWORD_RESET", "email": "a@example.com" })
+        );
+        assert_eq!(lookup_body("T"), json!({ "idToken": "T" }));
+        assert_eq!(refresh_form("AB-c/d="), "grant_type=refresh_token&refresh_token=AB-c%2Fd%3D");
+    }
+
+    #[test]
+    fn sign_in_and_refresh_replies_are_read() {
+        let sign_in = r#"{"kind":"identitytoolkit#VerifyPasswordResponse","localId":"u1","email":"a@example.com",
+            "idToken":"ID","refreshToken":"RT","expiresIn":"3600","registered":true}"#;
+        let tokens = Tokens { uid: "u1".into(), id_token: "ID".into(), refresh_token: "RT".into(), expires_in: 3600 };
+        assert_eq!(parse_sign_in(sign_in).unwrap(), tokens);
+        let refresh = r#"{"expires_in":"3600","token_type":"Bearer","refresh_token":"RT","id_token":"ID",
+            "user_id":"u1","project_id":"611249775744"}"#;
+        assert_eq!(parse_refresh(refresh).unwrap(), tokens);
+        assert!(parse_sign_in("{}").is_err());
+    }
+
+    #[test]
+    fn lookup_reports_verification() {
+        assert!(parse_email_verified(r#"{"users":[{"localId":"u1","emailVerified":true}]}"#).unwrap());
+        assert!(!parse_email_verified(r#"{"users":[{"localId":"u1","emailVerified":false}]}"#).unwrap());
+        assert!(!parse_email_verified(r#"{"users":[{"localId":"u1"}]}"#).unwrap());
+    }
+
+    #[test]
+    fn auth_errors_are_explained() {
+        let reply = |code: &str| format!(r#"{{"error":{{"code":400,"message":"{code}","errors":[]}}}}"#);
+        assert_eq!(AuthError::from_reply(&reply("EMAIL_EXISTS")), AuthError::EmailExists);
+        assert_eq!(AuthError::from_reply(&reply("INVALID_LOGIN_CREDENTIALS")), AuthError::BadCredentials);
+        assert_eq!(
+            AuthError::from_reply(&reply("WEAK_PASSWORD : Password should be at least 6 characters")),
+            AuthError::WeakPassword
+        );
+        assert_eq!(AuthError::from_reply(&reply("OPERATION_NOT_ALLOWED")), AuthError::SignInOff);
+        assert_eq!(AuthError::from_reply(&reply("INVALID_REFRESH_TOKEN")), AuthError::SignInAgain);
+        assert_eq!(AuthError::from_reply("not json"), AuthError::Other("UNKNOWN".into()));
+        assert!(AuthError::SignInAgain.to_string().contains("hermes setup --firebase"));
+        assert!(AuthError::Other("QUOTA".into()).to_string().contains("QUOTA"));
     }
 
     #[test]

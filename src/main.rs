@@ -17,7 +17,9 @@
 //! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
 //!   or an address's saved app password and default-account setting.
 
+mod carrier;
 mod chat;
+mod cloud;
 mod cli;
 mod config;
 mod console;
@@ -38,11 +40,11 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
+use crate::carrier::{Carrier, Delivery};
 use crate::cli::{Cli, Command};
 use crate::config::Settings;
 use crate::message::OutgoingMessage;
 use crate::style::Style;
-use crate::transport::{GmailTransport, Transport};
 
 fn main() {
     let cli = Cli::parse();
@@ -80,7 +82,8 @@ fn run(cli: Cli) -> Result<()> {
 
     let account = cli.resolve_account(settings.account.clone())?;
     match &cli.command {
-        Command::Setup { name, .. } => setup(&account, name.as_deref(), &mut settings, path),
+        Command::Setup { name, firebase: true, .. } => setup_firebase(&account, name.as_deref(), &mut settings, path),
+        Command::Setup { name, firebase: false, .. } => setup(&account, name.as_deref(), &mut settings, path),
         Command::Send { to, message } => {
             runtime()?.block_on(send(&account, &settings, to, &Command::message_text(message)))
         }
@@ -133,12 +136,29 @@ fn add(
         return Ok(());
     };
     let outgoing = notice(account, settings, address, message::Kind::Invite)?;
-    let sent = secrets::entry_for(account)
-        .and_then(|entry| secrets::load(&entry, account))
-        .and_then(|password| runtime()?.block_on(GmailTransport::new(account, password).send(&outgoing)));
-    sent.context("the friend was saved, but the invitation could not be sent")?;
-    println!("Sent an invitation to {}.", outgoing.to.join(", "));
+    let sent = Carrier::open(account, settings).and_then(|carrier| {
+        runtime()?.block_on(async {
+            // Accepting them first lets their answer reach a Firebase inbox.
+            carrier.accept_contact(address).await?;
+            carrier.send(&outgoing).await
+        })
+    });
+    let delivery = sent.context("the friend was saved, but the invitation could not be sent")?;
+    println!("Sent an invitation to {}.", delivery_summary(&delivery));
     Ok(())
+}
+
+/// Describes who a message reached and how, for example
+/// `bob+hermes@example.com` or `bob+hermes@example.com on Hermes and
+/// carol+hermes@example.com by Gmail`.
+fn delivery_summary(delivery: &Delivery) -> String {
+    match (delivery.firebase.is_empty(), delivery.gmail.is_empty()) {
+        (false, false) => {
+            format!("{} on Hermes and {} by Gmail", delivery.firebase.join(", "), delivery.gmail.join(", "))
+        }
+        (false, true) => delivery.firebase.join(", "),
+        _ => delivery.gmail.join(", "),
+    }
 }
 
 /// Builds an invitation or acceptance from `account` to `address`.
@@ -152,15 +172,9 @@ fn notice(account: &str, settings: &Settings, address: &str, kind: message::Kind
     Ok(OutgoingMessage { kind, ..outgoing_message(account, settings, &recipients, &body) })
 }
 
-/// IMAP search for invitations.
-fn invitation_criteria() -> String {
-    format!("HEADER {} invite", message::KIND_HEADER)
-}
-
 /// Lists chat requests for `hermes requests`.
 async fn requests(account: &str, settings: &Settings, limit: usize) -> Result<()> {
-    let password = secrets::load(&secrets::entry_for(account)?, account)?;
-    let invitations = GmailTransport::new(account, password).recent(limit, &invitation_criteria()).await?;
+    let invitations = Carrier::open(account, settings)?.invitations(limit).await?;
     let pending = invite::pending_requests(&invitations, settings, account);
     if pending.is_empty() {
         println!("No chat requests.");
@@ -183,11 +197,10 @@ async fn accept(
     settings: &mut Settings,
     path: Option<&Path>,
 ) -> Result<()> {
-    let password = secrets::load(&secrets::entry_for(account)?, account)?;
-    let transport = GmailTransport::new(account, password);
+    let carrier = Carrier::open(account, settings)?;
     let known_name = match nickname {
         Some(_) => None,
-        None => transport.recent(50, &invitation_criteria()).await.ok().and_then(|invitations| {
+        None => carrier.invitations(50).await.ok().and_then(|invitations| {
             let sender = config::base_address(address);
             invite::pending_requests(&invitations, settings, account)
                 .into_iter()
@@ -198,7 +211,11 @@ async fn accept(
     let saved = save_acceptance(settings, address, nickname, known_name.as_deref(), path)?;
     println!("{saved}");
     let outgoing = notice(account, settings, address, message::Kind::Accept)?;
-    transport.send(&outgoing).await.context("the friend was saved, but the acceptance could not be sent")?;
+    let sent = async {
+        carrier.accept_contact(address).await?;
+        carrier.send(&outgoing).await
+    };
+    sent.await.context("the friend was saved, but the acceptance could not be sent")?;
     println!("Sent an acceptance, so the chat opens on their side too.");
     Ok(())
 }
@@ -275,22 +292,31 @@ fn save_group(settings: &mut Settings, name: &str, members: &str, path: Option<&
     Ok(format!("{verb} group {name}: {}.", settings.groups[&name].join(", ")))
 }
 
-/// Removes a friend or group by name, or an account's saved app password and
-/// default-account setting by address, then reports what was removed.
+/// Removes a friend or group by name, or by address an account's saved app
+/// password, Firebase sign-in and default-account setting, then reports what
+/// was removed.
 fn remove(target: &str, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
     let target = target.trim();
     let lines = if target.contains('@') {
         config::validate_address(target)?;
-        let removed_password = secrets::remove(&secrets::entry_for(target)?)?;
-        let cleared_default = settings
+        let default_account = settings
             .account
             .as_deref()
             .is_some_and(|saved| saved.eq_ignore_ascii_case(target));
-        if cleared_default {
+        let removal = Removal {
+            app_password: secrets::remove(&secrets::entry_for(target)?)?,
+            firebase_sign_in: secrets::remove(&secrets::firebase_entry_for(target)?)?,
+            default_account,
+        };
+        if default_account {
             settings.account = None;
+            // The Firebase user ID belongs to the default account's sign-in.
+            if let Some(firebase) = settings.firebase.as_mut() {
+                firebase.uid = None;
+            }
             save(settings, path)?;
         }
-        removal_summary(target, removed_password, cleared_default)
+        removal_summary(target, removal)
     } else {
         let name = contacts::validate_nickname(target)?;
         if let Some(address) = contacts::remove_friend(settings, &name) {
@@ -307,13 +333,24 @@ fn remove(target: &str, settings: &mut Settings, path: Option<&Path>) -> Result<
     Ok(())
 }
 
-/// Builds the lines `hermes remove <address>` prints. Never includes the password itself.
-fn removal_summary(address: &str, removed_password: bool, cleared_default: bool) -> Vec<String> {
+/// What `hermes remove <address>` removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Removal {
+    app_password: bool,
+    firebase_sign_in: bool,
+    default_account: bool,
+}
+
+/// Builds the lines `hermes remove <address>` prints. Never includes a secret itself.
+fn removal_summary(address: &str, removal: Removal) -> Vec<String> {
     let mut lines = Vec::new();
-    if removed_password {
+    if removal.app_password {
         lines.push(format!("Removed the saved app password for {address} from the system keyring."));
     }
-    if cleared_default {
+    if removal.firebase_sign_in {
+        lines.push(format!("Removed the saved Hermes sign-in for {address} from the system keyring."));
+    }
+    if removal.default_account {
         lines.push(format!(
             "{address} is no longer the default account; run `hermes setup <address>` to choose one."
         ));
@@ -384,6 +421,126 @@ fn setup(account: &str, name: Option<&str>, settings: &mut Settings, path: Optio
     Ok(())
 }
 
+/// Signs up or signs in to Hermes on Firebase for `account`, has the address
+/// verified by email, and remembers the sign-in.
+///
+/// The Hermes password is used only here. Firebase answers with a refresh
+/// token, which is kept in the system keyring; the password is not stored.
+fn setup_firebase(account: &str, name: Option<&str>, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+    let section = settings.firebase.clone().unwrap_or_default();
+    let Some(project) = firebase::resolve_config(
+        section.api_key.as_deref(),
+        section.database_url.as_deref(),
+        (firebase::BUILT_IN_API_KEY, firebase::BUILT_IN_DATABASE_URL),
+    ) else {
+        bail!(
+            "this copy of Hermes does not know the Hermes Firebase project; add api_key and database_url \
+             under [firebase] in the settings file"
+        );
+    };
+    let project = project?;
+    let email = config::base_address(account);
+    println!("Account: {email}");
+    let name = match name {
+        Some(name) => Some(contacts::validate_display_name(name)?),
+        None => prompt_nickname(settings.name.as_deref())?,
+    };
+
+    let auth = cloud::Auth::new(project.clone())?;
+    let rt = runtime()?;
+    println!("Your Hermes password signs you in to Hermes. It is not your Gmail password.");
+    let password = rpassword::prompt_password("Hermes password: ").context("could not read the password")?;
+    let mut tokens = match rt.block_on(auth.sign_in(&email, &password)) {
+        Ok(tokens) => {
+            println!("Signed in to your Hermes account.");
+            tokens
+        }
+        // A wrong password and a missing account look the same; creating
+        // the account tells them apart.
+        Err(error) if matches!(error.downcast_ref(), Some(firebase::AuthError::BadCredentials)) => {
+            let again = rpassword::prompt_password("No account with this password yet. Type it again to create one: ")
+                .context("could not read the password")?;
+            if again != password {
+                bail!("the two passwords differ; no account was created");
+            }
+            match rt.block_on(auth.sign_up(&email, &password)) {
+                Ok(tokens) => {
+                    println!("Created your Hermes account.");
+                    tokens
+                }
+                Err(error) if matches!(error.downcast_ref(), Some(firebase::AuthError::EmailExists)) => {
+                    if confirm(&format!(
+                        "{email} already has a Hermes account with another password. Send a password-reset email?"
+                    ))? {
+                        rt.block_on(auth.send_password_reset(&email))?;
+                        println!("Sent. Choose a new password with the link in it, then run this setup again.");
+                    }
+                    bail!("not signed in");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+
+    if !rt.block_on(auth.email_verified(&tokens.id_token))? {
+        rt.block_on(auth.send_verification(&tokens.id_token))?;
+        println!("A verification email was sent to {email}. Open the link in it, then press Enter here.");
+        loop {
+            if !wait_for_enter()? {
+                bail!("setup stopped before {email} was verified; run `hermes setup --firebase` again");
+            }
+            if rt.block_on(auth.email_verified(&tokens.id_token))? {
+                break;
+            }
+            println!("Not verified yet. Open the link in the email (it may be in spam), then press Enter.");
+        }
+        // Only ID tokens issued after verification carry the verified claim
+        // that the database rules ask for.
+        tokens = rt.block_on(auth.refresh(&tokens.refresh_token))?;
+    }
+    println!("{email} is verified.");
+
+    secrets::store_token(&secrets::firebase_entry_for(account)?, &tokens.refresh_token)?;
+    let cloud = cloud::Cloud::open(project, account, &tokens.uid)?
+        .context("the sign-in was saved but could not be read back from the keyring")?;
+    let found = rt.block_on(async {
+        cloud.register().await?;
+        cloud.sync_contacts(&contacts::friend_addresses(settings)).await
+    })?;
+
+    settings.account = Some(account.to_owned());
+    if name.is_some() {
+        settings.name = name;
+    }
+    settings.firebase = Some(config::FirebaseSettings { uid: Some(tokens.uid), ..section });
+    match path {
+        Some(path) => {
+            settings.save(path)?;
+            let shown = settings.name.as_deref().unwrap_or("(no nickname)");
+            println!("Saved {account} as your default account and {shown} as your nickname in {}.", path.display());
+        }
+        None => println!("No user configuration folder found; pass --account with each command."),
+    }
+    println!("Signed in to Hermes. {found} of your saved friends already use it; messages to them go through Hermes.");
+    Ok(())
+}
+
+/// Asks a yes-or-no question; anything but `y` or `yes` is no.
+fn confirm(question: &str) -> Result<bool> {
+    print!("{question} [y/N]: ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Waits for Enter. Returns `false` at end of input.
+fn wait_for_enter() -> Result<bool> {
+    let mut line = String::new();
+    Ok(std::io::stdin().lock().read_line(&mut line)? > 0)
+}
+
 /// Builds the outgoing mail for `body` from `account` to `recipients`.
 fn outgoing_message(account: &str, settings: &Settings, recipients: &contacts::Recipients, body: &str) -> OutgoingMessage {
     OutgoingMessage {
@@ -402,12 +559,11 @@ fn outgoing_message(account: &str, settings: &Settings, recipients: &contacts::R
 /// Sends `body` from `account` to the recipients named in `to`.
 async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Result<()> {
     let recipients = contacts::resolve_recipients(settings, to)?;
-    let password = secrets::load(&secrets::entry_for(account)?, account)?;
     let outgoing = outgoing_message(account, settings, &recipients, body);
-    GmailTransport::new(account, password).send(&outgoing).await?;
+    let delivery = Carrier::open(account, settings)?.send(&outgoing).await?;
     match &recipients.group {
-        Some(group) => println!("Sent to group {group} ({}).", recipients.addresses.join(", ")),
-        None => println!("Sent to {}.", recipients.addresses.join(", ")),
+        Some(group) => println!("Sent to group {group} ({}).", delivery_summary(&delivery)),
+        None => println!("Sent to {}.", delivery_summary(&delivery)),
     }
     Ok(())
 }
@@ -418,9 +574,8 @@ async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Resul
 /// in a mail app), plus the user's own chat mail. Chat requests found among
 /// the recent mail are counted at the end.
 async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
-    let password = secrets::load(&secrets::entry_for(account)?, account)?;
     let criteria = watch::chat_criteria(&contacts::friend_addresses(settings));
-    let found = GmailTransport::new(account, password).recent(limit, &criteria).await?;
+    let found = Carrier::open(account, settings)?.recent(limit, &criteria).await?;
     let pending = invite::pending_requests(&found, settings, account);
     let messages: Vec<_> = found
         .into_iter()
@@ -466,8 +621,12 @@ async fn watch(
     bell: bool,
     old_all_flag: bool,
 ) -> Result<()> {
-    let password = secrets::load(&secrets::entry_for(account)?, account)?;
-    let transport = GmailTransport::new(account, password);
+    let carrier = Carrier::open(account, settings)?;
+    // Friends who joined Hermes on Firebase after being saved are accepted
+    // there now, so their messages are let in.
+    if let Err(error) = carrier.sync_contacts(settings).await {
+        eprintln!("warning: could not update your accepted friends on Hermes: {error:#}");
+    }
     if old_all_flag {
         println!("--all no longer has an effect: chat requests from people you have not accepted appear here anyway.");
     }
@@ -487,15 +646,16 @@ async fn watch(
     if interactive {
         console.line(&style.muted("Type `<nickname> <message>` to send; /help lists the commands."));
     }
-    let mut connected_before = false;
+    // Each route (Firebase, Gmail) reports its own first connection.
+    let mut connected: Vec<String> = Vec::new();
     let mut on_event = |event: watch::WatchEvent<'_>| match event {
         watch::WatchEvent::Connected { folder } => {
-            if connected_before {
-                console.line(&style.muted("Reconnected."));
+            if connected.iter().any(|known| known == folder) {
+                console.line(&style.muted(&format!("Reconnected to {folder}.")));
             } else {
                 let stop = if interactive { "/quit or Ctrl+C" } else { "Ctrl+C" };
                 console.line(&style.muted(&format!("Watching {folder} for new messages from your friends. {stop} stops.")));
-                connected_before = true;
+                connected.push(folder.to_owned());
             }
         }
         watch::WatchEvent::Message(message) => {
@@ -530,7 +690,7 @@ async fn watch(
     // (including their replies from a mail app) without reconnecting.
     let criteria = || watch::chat_criteria(&contacts::friend_addresses(&settings.borrow()));
     let window = Window {
-        transport: &transport,
+        carrier: &carrier,
         account,
         settings: &settings,
         requests: &requests,
@@ -539,7 +699,7 @@ async fn watch(
         style,
     };
     tokio::select! {
-        watched = transport.watch(&criteria, &mut on_event) => watched?,
+        watched = carrier.watch(&criteria, &mut on_event) => watched?,
         chatted = chat_input(&window, &mut lines_rx), if interactive => chatted,
     }
     console.line(&style.muted("Stopped watching."));
@@ -548,7 +708,7 @@ async fn watch(
 
 /// What the typed-line handler of the watch window works with.
 struct Window<'a> {
-    transport: &'a GmailTransport,
+    carrier: &'a Carrier,
     account: &'a str,
     /// Shared with the watcher; see [`watch`] for how the borrows are kept apart.
     settings: &'a RefCell<Settings>,
@@ -564,7 +724,7 @@ struct Window<'a> {
 /// Problems with a single line, such as an unknown nickname, an invalid
 /// friend or a failed send, are printed and do not stop the window.
 async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
-    let Window { transport, account, settings, requests, path, console, style } = *window;
+    let Window { carrier, account, settings, requests, path, console, style } = *window;
     let mut target: Option<String> = None;
     while let Some(line) = lines.recv().await {
         match chat::parse_line(&line, target.as_deref()) {
@@ -651,8 +811,8 @@ async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::Unbounde
                         continue;
                     }
                 };
-                match transport.send(&outgoing).await {
-                    Ok(()) => {
+                match carrier.send(&outgoing).await {
+                    Ok(_) => {
                         let date = mail_parser::DateTime::from_timestamp(outgoing.date).to_rfc3339();
                         let settings = settings.borrow();
                         let group = recipients.group.as_deref();
@@ -671,14 +831,19 @@ async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::Unbounde
 /// reports the outcome there. The settings are borrowed only to build the
 /// mail, not while it is sent.
 async fn send_notice(window: &Window<'_>, address: &str, kind: message::Kind) {
-    let Window { transport, account, settings, console, .. } = *window;
+    let Window { carrier, account, settings, console, .. } = *window;
     let outgoing = match notice(account, &settings.borrow(), address, kind) {
         Ok(outgoing) => outgoing,
         Err(error) => return console.error(&format!("error: {error:#}")),
     };
-    match transport.send(&outgoing).await {
-        Ok(()) if kind == message::Kind::Accept => console.line("Sent an acceptance, so the chat opens on their side too."),
-        Ok(()) => console.line(&format!("Sent an invitation to {}.", outgoing.to.join(", "))),
+    let sent = async {
+        // Accepting them first lets their answer reach a Firebase inbox.
+        carrier.accept_contact(address).await?;
+        carrier.send(&outgoing).await
+    };
+    match sent.await {
+        Ok(_) if kind == message::Kind::Accept => console.line("Sent an acceptance, so the chat opens on their side too."),
+        Ok(delivery) => console.line(&format!("Sent an invitation to {}.", delivery_summary(&delivery))),
         Err(error) => {
             let what = if kind == message::Kind::Accept { "acceptance" } else { "invitation" };
             console.error(&format!("error: the friend was saved, but the {what} could not be sent: {error:#}"));
@@ -696,7 +861,7 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{notice, outgoing_message, removal_summary, save_acceptance, save_friend, save_group, save_ignored};
+    use super::{Removal, notice, outgoing_message, removal_summary, save_acceptance, save_friend, save_group, save_ignored};
     use crate::config::Settings;
     use crate::message::{self, ChatMessage};
     use crate::{chat, contacts, view, watch};
@@ -882,7 +1047,7 @@ mod tests {
 
     #[test]
     fn summary_reports_password_and_default_removed() {
-        let lines = removal_summary("alice@example.com", true, true);
+        let lines = removal_summary("alice@example.com", Removal { app_password: true, firebase_sign_in: false, default_account: true });
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("Removed the saved app password for alice@example.com"));
         assert!(lines[1].contains("no longer the default account"));
@@ -890,22 +1055,28 @@ mod tests {
 
     #[test]
     fn summary_reports_password_only() {
-        let lines = removal_summary("alice@example.com", true, false);
+        let lines = removal_summary("alice@example.com", Removal { app_password: true, firebase_sign_in: false, default_account: false });
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("Removed the saved app password"));
     }
 
     #[test]
     fn summary_reports_default_only() {
-        let lines = removal_summary("alice@example.com", false, true);
+        let lines = removal_summary("alice@example.com", Removal { app_password: false, firebase_sign_in: false, default_account: true });
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("no longer the default account"));
     }
 
     #[test]
+    fn summary_reports_the_firebase_sign_in() {
+        let lines = removal_summary("alice@example.com", Removal { app_password: false, firebase_sign_in: true, default_account: false });
+        assert_eq!(lines, vec!["Removed the saved Hermes sign-in for alice@example.com from the system keyring.".to_owned()]);
+    }
+
+    #[test]
     fn summary_says_plainly_when_nothing_was_saved() {
         assert_eq!(
-            removal_summary("bob@example.com", false, false),
+            removal_summary("bob@example.com", Removal { app_password: false, firebase_sign_in: false, default_account: false }),
             vec!["Nothing was saved for bob@example.com; no changes made.".to_owned()]
         );
     }

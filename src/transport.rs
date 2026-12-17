@@ -158,6 +158,13 @@ impl GmailTransport {
 }
 
 /// Builds a rustls connector that trusts the bundled Mozilla root certificates.
+fn tls_connector() -> Result<TlsConnector> {
+    Ok(TlsConnector::from(Arc::new(tls_client_config()?)))
+}
+
+/// The rustls client settings used for every TLS connection Hermes makes:
+/// IMAP here, and HTTPS to Firebase in [`crate::cloud`]. Trusts the bundled
+/// Mozilla root certificates.
 ///
 /// The *ring* provider needs only a C compiler to build, so the Windows GNU
 /// target needs neither CMake nor NASM, and lettre's SMTP TLS uses the same
@@ -165,15 +172,14 @@ impl GmailTransport {
 /// post-quantum key exchange; the aws-lc-rs provider adds that at the cost of
 /// those extra build tools.
 #[allow(deprecated)]
-fn tls_connector() -> Result<TlsConnector> {
+pub fn tls_client_config() -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    Ok(ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
+        .with_no_client_auth())
 }
 
 /// Opens, read-only, the folder Hermes reads from and returns its name.

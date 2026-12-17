@@ -5,7 +5,8 @@
 //!
 //! User settings live in `hermes/config.toml` under the user's configuration
 //! folder: the default account, the user's own nickname, friends, groups and
-//! the addresses whose chat requests are ignored.
+//! the addresses whose chat requests are ignored, and the `[firebase]`
+//! section for the Firebase backend.
 //! The app password is never written there; it lives in the OS keyring.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +35,8 @@ pub const FALLBACK_FOLDER: &str = "INBOX";
 
 /// Service name under which the app password is stored in the OS keyring.
 pub const KEYRING_SERVICE: &str = "hermes";
+/// Service name under which the Firebase refresh token is stored in the OS keyring.
+pub const FIREBASE_KEYRING_SERVICE: &str = "hermes-firebase";
 
 /// Plus-address tag that routes chat mail to the Hermes label.
 pub const PLUS_TAG: &str = "hermes";
@@ -66,6 +69,35 @@ pub struct Settings {
     /// plus tags and in lower case.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ignored: BTreeSet<String>,
+    /// Firebase settings; present once `hermes setup --firebase` has run, or
+    /// when the project values are set by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firebase: Option<FirebaseSettings>,
+}
+
+/// The `[firebase]` section of the settings file.
+///
+/// The project values override the ones built into the binary (see
+/// [`crate::firebase::resolve_config`]); neither is secret. The refresh
+/// token that proves who the user is lives in the keyring, not here.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirebaseSettings {
+    /// Web API key of the Firebase project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Realtime Database URL of the Firebase project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_url: Option<String>,
+    /// User ID of the account's Firebase sign-in, set by `hermes setup --firebase`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+}
+
+impl Settings {
+    /// The Firebase user ID, when this account has signed in to Firebase.
+    pub fn firebase_uid(&self) -> Option<&str> {
+        self.firebase.as_ref()?.uid.as_deref()
+    }
 }
 
 impl Settings {
@@ -189,7 +221,18 @@ mod tests {
         settings.friends.insert("carol".into(), "carol@example.com".into());
         settings.groups.insert("team".into(), vec!["bob".into(), "carol".into()]);
         settings.ignored.insert("mallory@example.com".into());
+        settings.firebase = Some(FirebaseSettings { uid: Some("uid-alice".into()), ..FirebaseSettings::default() });
         settings
+    }
+
+    #[test]
+    fn firebase_section_is_optional_and_readable() {
+        let text = "account = \"alice@example.com\"\n\n[firebase]\nuid = \"u1\"\n\
+                    database_url = \"https://x.firebaseio.com\"\n";
+        let settings = Settings::parse(text).unwrap();
+        assert_eq!(settings.firebase_uid(), Some("u1"));
+        assert_eq!(settings.firebase.unwrap().database_url.as_deref(), Some("https://x.firebaseio.com"));
+        assert_eq!(Settings::default().firebase_uid(), None);
     }
 
     #[test]
