@@ -1,9 +1,10 @@
 //! Hermes: one-to-one terminal chat carried over ordinary email.
 //!
 //! Phase 1 provides three commands:
-//! - `hermes setup` stores the Gmail app password in the OS keyring,
-//! - `hermes send <to> <message>` sends one chat message over SMTP,
-//! - `hermes inbox` lists recent chat messages over IMAP.
+//! - `hermes setup <address>` stores the Gmail app password in the OS keyring
+//!   and remembers the address as the default account,
+//! - `hermes send <to> <message...>` (alias `s`) sends one chat message over SMTP,
+//! - `hermes inbox` (alias `i`) lists recent chat messages over IMAP.
 
 mod cli;
 mod config;
@@ -27,11 +28,18 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let account = cli.account()?;
-    match cli.command {
-        Command::Setup => setup(&account),
-        Command::Send { to, message } => runtime()?.block_on(send(&account, &to, &message)),
-        Command::Inbox { limit } => runtime()?.block_on(inbox(&account, limit)),
+    let config_path = config::config_path();
+    let saved = match &config_path {
+        Some(path) => config::read_saved_account(path)?,
+        None => None,
+    };
+    let account = cli.resolve_account(saved)?;
+    match &cli.command {
+        Command::Setup { .. } => setup(&account, config_path.as_deref()),
+        Command::Send { to, message } => {
+            runtime()?.block_on(send(&account, to, &Command::message_text(message)))
+        }
+        Command::Inbox { limit } => runtime()?.block_on(inbox(&account, *limit)),
     }
 }
 
@@ -43,14 +51,22 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("could not start the async runtime")
 }
 
-/// Prompts for the app password without echoing it and saves it in the keyring.
-fn setup(account: &str) -> Result<()> {
+/// Prompts for the app password without echoing it, saves it in the keyring
+/// and remembers `account` as the default account.
+fn setup(account: &str, config_path: Option<&std::path::Path>) -> Result<()> {
     println!("Account: {account}");
     println!("Create an app password named \"Hermes\" in your Google Account (2-Step Verification must be on).");
     let password = rpassword::prompt_password("App password: ").context("could not read the password")?;
     let entry = secrets::entry_for(account)?;
     secrets::store(&entry, &password)?;
     println!("Saved in the system keyring. The login is checked the first time you run `hermes send` or `hermes inbox`.");
+    match config_path {
+        Some(path) => {
+            config::write_saved_account(path, account)?;
+            println!("Default account saved in {}; `hermes s` and `hermes i` now work without --account.", path.display());
+        }
+        None => println!("No user configuration folder found; pass --account with each command."),
+    }
     Ok(())
 }
 

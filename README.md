@@ -19,17 +19,20 @@ Hermes is a one-to-one terminal messenger that carries plain-text chat messages 
 ## Usage
 
 ```sh
-# Save your app password in the system keyring (prompted, not echoed)
-hermes setup --account you@example.com
+# Once: save your app password in the system keyring (prompted, not echoed)
+# and remember your address as the default account
+hermes setup you@example.com
 
-# Send a message; a plain address is sent to its +hermes form
-hermes send --account you@example.com friend@example.com "Hello from Hermes"
+# Send a message; everything after the address is the message, no quotes needed
+hermes s friend@example.com hello there
 
-# Show the 20 most recent chat messages
-hermes inbox --account you@example.com
+# Show the 20 most recent chat messages (-n to change the count)
+hermes i
 ```
 
-The account can also be set once with the `HERMES_ACCOUNT` environment variable.
+`s` and `i` are short for `send` and `inbox`. Recipients need a full address; a plain address is sent to its `+hermes` form.
+
+`hermes setup` stores only the account address in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). To use another account for one command, pass `--account` before the recipient, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
 
 ## Security notes
 
