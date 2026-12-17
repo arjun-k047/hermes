@@ -124,7 +124,7 @@ pub fn sent_line_styled(
     date: &str,
     style: Style,
 ) -> String {
-    let sender = settings.name.as_deref().map_or_else(|| "you".to_owned(), clean);
+    let sender = settings.own_name().map_or_else(|| "you".to_owned(), clean);
     let target = match group {
         Some(group) => format!("group {group}"),
         None => recipients
@@ -144,11 +144,12 @@ pub fn sent_line_styled(
     )
 }
 
-/// Lists the user's own nickname, friends and groups for `hermes friends`.
+/// Lists the nickname of the account in use, the friends and the groups for
+/// `hermes friends`.
 pub fn friends_listing(settings: &Settings) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Some(account) = &settings.account {
-        match &settings.name {
+    if let Some(account) = settings.active_account.as_ref().or(settings.account.as_ref()) {
+        match settings.own_name() {
             Some(name) => lines.push(format!("You: {name} <{account}>")),
             None => lines.push(format!("You: {account}")),
         }

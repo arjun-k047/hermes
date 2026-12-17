@@ -56,9 +56,13 @@ pub struct Settings {
     /// Default account used when `--account` and `HERMES_ACCOUNT` are not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// The user's own nickname, sent as the display name in the From header.
+    /// The default account's nickname, sent as the display name of its messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Nicknames of other accounts used on this computer, by address without
+    /// a plus tag, in lower case.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, String>,
     /// Friend nickname to address.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub friends: BTreeMap<String, String>,
@@ -69,17 +73,22 @@ pub struct Settings {
     /// plus tags and in lower case.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ignored: BTreeSet<String>,
-    /// Firebase settings; present once `hermes setup --firebase` has run, or
-    /// when the project values are set by hand.
+    /// Firebase project values set by hand; see [`FirebaseSettings`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firebase: Option<FirebaseSettings>,
+    /// The account this run of Hermes uses, when known. Not saved: it comes
+    /// from `--account`, `HERMES_ACCOUNT` or the default each time.
+    #[serde(skip)]
+    pub active_account: Option<String>,
 }
 
 /// The `[firebase]` section of the settings file.
 ///
 /// The project values override the ones built into the binary (see
-/// [`crate::firebase::resolve_config`]); neither is secret. The refresh
-/// token that proves who the user is lives in the keyring, not here.
+/// [`crate::firebase::resolve_config`]); neither is secret. Whether an
+/// account is signed in is decided by its refresh token in the keyring, and
+/// its user ID is read from that sign-in, so nothing per account is kept here.
+/// (Earlier test builds wrote a `uid` here; it is ignored.)
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirebaseSettings {
     /// Web API key of the Firebase project.
@@ -88,15 +97,51 @@ pub struct FirebaseSettings {
     /// Realtime Database URL of the Firebase project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database_url: Option<String>,
-    /// User ID of the account's Firebase sign-in, set by `hermes setup --firebase`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uid: Option<String>,
 }
 
 impl Settings {
-    /// The Firebase user ID, when this account has signed in to Firebase.
-    pub fn firebase_uid(&self) -> Option<&str> {
-        self.firebase.as_ref()?.uid.as_deref()
+    /// The nickname of the account in use: its own entry in `names`, or the
+    /// default nickname when it is the default account (or no default is set).
+    pub fn own_name(&self) -> Option<&str> {
+        let account = self.active_account.as_deref().or(self.account.as_deref());
+        if let Some(name) = account.and_then(|account| self.names.get(&base_address(account))) {
+            return Some(name);
+        }
+        let is_default = match (account, self.account.as_deref()) {
+            (Some(account), Some(default)) => base_address(account) == base_address(default),
+            _ => true,
+        };
+        if is_default { self.name.as_deref() } else { None }
+    }
+
+    /// Reports whether `account` is the default account.
+    pub fn is_default(&self, account: &str) -> bool {
+        self.account.as_deref().is_some_and(|default| base_address(default) == base_address(account))
+    }
+
+    /// Makes `account` the default. The previous default keeps its nickname,
+    /// moved into `names`, and `account`'s own nickname becomes the default one.
+    pub fn make_default(&mut self, account: &str) {
+        if let Some(previous) = self.account.clone()
+            && !self.is_default(account)
+        {
+            if let Some(name) = self.name.take() {
+                self.names.insert(base_address(&previous), name);
+            }
+            self.name = self.names.remove(&base_address(account));
+        }
+        self.account = Some(account.to_owned());
+    }
+
+    /// Records `name` as the nickname of `account`: the default nickname
+    /// when it is the default account, otherwise its own entry.
+    pub fn set_own_name(&mut self, account: &str, name: String) {
+        let is_default = self.account.as_deref().is_none_or(|default| base_address(default) == base_address(account));
+        if is_default {
+            self.name = Some(name);
+        } else {
+            self.names.insert(base_address(account), name);
+        }
     }
 }
 
@@ -221,8 +266,51 @@ mod tests {
         settings.friends.insert("carol".into(), "carol@example.com".into());
         settings.groups.insert("team".into(), vec!["bob".into(), "carol".into()]);
         settings.ignored.insert("mallory@example.com".into());
-        settings.firebase = Some(FirebaseSettings { uid: Some("uid-alice".into()), ..FirebaseSettings::default() });
+        settings.names.insert("alice.work@example.com".into(), "Alice at work".into());
+        settings.firebase = Some(FirebaseSettings { database_url: Some("https://x.firebaseio.com".into()), ..FirebaseSettings::default() });
         settings
+    }
+
+    #[test]
+    fn each_account_has_its_own_nickname() {
+        let mut settings = sample_settings();
+        assert_eq!(settings.own_name(), Some("Alice"), "default account");
+        settings.active_account = Some("Alice.Work+hermes@Example.com".into());
+        assert_eq!(settings.own_name(), Some("Alice at work"));
+        settings.active_account = Some("other@example.com".into());
+        assert_eq!(settings.own_name(), None, "the default nickname is not lent to other accounts");
+
+        settings.set_own_name("other@example.com", "Other".into());
+        assert_eq!(settings.own_name(), Some("Other"));
+        settings.set_own_name("alice@example.com", "Alice L".into());
+        assert_eq!(settings.name.as_deref(), Some("Alice L"));
+
+        let fresh = Settings { active_account: Some("bob@example.com".into()), ..Settings::default() };
+        assert_eq!(fresh.own_name(), None);
+        let mut first = Settings::default();
+        first.set_own_name("bob@example.com", "Bob".into());
+        assert_eq!(first.name.as_deref(), Some("Bob"), "with no default yet, the name is the default one");
+    }
+
+    #[test]
+    fn changing_the_default_keeps_both_nicknames() {
+        let mut settings = sample_settings();
+        assert!(settings.is_default("Alice+hermes@example.com"));
+        settings.make_default("alice.work@example.com");
+        assert_eq!(settings.account.as_deref(), Some("alice.work@example.com"));
+        assert_eq!(settings.name.as_deref(), Some("Alice at work"));
+        assert_eq!(settings.names.get("alice@example.com").map(String::as_str), Some("Alice"));
+        assert!(!settings.names.contains_key("alice.work@example.com"));
+
+        let mut first = Settings::default();
+        first.make_default("bob@example.com");
+        assert_eq!(first.account.as_deref(), Some("bob@example.com"));
+    }
+
+    #[test]
+    fn the_account_in_use_is_not_saved() {
+        let settings = Settings { active_account: Some("bob@example.com".into()), ..Settings::default() };
+        assert!(!settings.to_toml().unwrap().contains("bob@example.com"));
     }
 
     #[test]
@@ -230,9 +318,9 @@ mod tests {
         let text = "account = \"alice@example.com\"\n\n[firebase]\nuid = \"u1\"\n\
                     database_url = \"https://x.firebaseio.com\"\n";
         let settings = Settings::parse(text).unwrap();
-        assert_eq!(settings.firebase_uid(), Some("u1"));
         assert_eq!(settings.firebase.unwrap().database_url.as_deref(), Some("https://x.firebaseio.com"));
-        assert_eq!(Settings::default().firebase_uid(), None);
+        assert!(Settings::default().firebase.is_none());
+        assert!(!Settings::parse(text).unwrap().to_toml().unwrap().contains("uid"), "an old uid is dropped");
     }
 
     #[test]

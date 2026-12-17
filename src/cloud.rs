@@ -125,6 +125,9 @@ struct Session {
     refresh_token: String,
     /// The current ID token and when it expires.
     id_token: Option<(String, Instant)>,
+    /// The user ID, as reported with the last ID token. Taken from the token
+    /// rather than from settings, so it always belongs to the signed-in user.
+    uid: Option<String>,
 }
 
 /// A signed-in client of the Hermes Realtime Database.
@@ -134,16 +137,15 @@ pub struct Cloud {
     config: FirebaseConfig,
     /// The user's address without a plus tag, in lower case.
     account: String,
-    uid: String,
     token_entry: Entry,
     // Locked only briefly, never across an `.await`.
     session: Mutex<Session>,
 }
 
 impl Cloud {
-    /// Opens the client for `account`, signed in as `uid`, with the refresh
-    /// token saved in the keyring. Returns `None` if no token is saved.
-    pub fn open(config: FirebaseConfig, account: &str, uid: &str) -> Result<Option<Self>> {
+    /// Opens the client for `account` with the refresh token saved in the
+    /// keyring for it. Returns `None` if no token is saved.
+    pub fn open(config: FirebaseConfig, account: &str) -> Result<Option<Self>> {
         let token_entry = secrets::firebase_entry_for(account)?;
         let Some(refresh_token) = secrets::load_optional(&token_entry)? else {
             return Ok(None);
@@ -153,9 +155,8 @@ impl Cloud {
             stream_http: http_client(true)?,
             config,
             account: base_address(account),
-            uid: uid.to_owned(),
             token_entry,
-            session: Mutex::new(Session { refresh_token, id_token: None }),
+            session: Mutex::new(Session { refresh_token, id_token: None, uid: None }),
         }))
     }
 
@@ -179,7 +180,17 @@ impl Cloud {
         let mut session = self.session.lock().expect("session lock");
         session.refresh_token = tokens.refresh_token;
         session.id_token = Some((tokens.id_token.clone(), expires));
+        session.uid = Some(tokens.uid);
         Ok(tokens.id_token)
+    }
+
+    /// The signed-in user's ID, signing in first if needed.
+    pub async fn uid(&self) -> Result<String> {
+        if let Some(uid) = self.session.lock().expect("session lock").uid.clone() {
+            return Ok(uid);
+        }
+        self.id_token().await?;
+        Ok(self.session.lock().expect("session lock").uid.clone().expect("set by id_token"))
     }
 
     /// Drops the current ID token, so the next request gets a new one.
@@ -213,7 +224,8 @@ impl Cloud {
     /// Records the user's address, so others can find them.
     pub async fn register(&self) -> Result<()> {
         let key = firebase::email_key(&self.account)?;
-        self.request(Method::PUT, &format!("emailToUid/{key}"), None, Some(&json!(self.uid))).await.map(drop)
+        let uid = self.uid().await?;
+        self.request(Method::PUT, &format!("emailToUid/{key}"), None, Some(&json!(uid))).await.map(drop)
     }
 
     /// Returns the user ID of the Hermes user with `address`, if there is one.
@@ -225,7 +237,7 @@ impl Cloud {
 
     /// Records that the user accepts messages from `other_uid`.
     pub async fn accept_contact(&self, other_uid: &str) -> Result<()> {
-        let path = format!("contacts/{}/{other_uid}", self.uid);
+        let path = format!("contacts/{}/{other_uid}", self.uid().await?);
         self.request(Method::PUT, &path, None, Some(&json!(true))).await.map(drop)
     }
 
@@ -242,10 +254,10 @@ impl Cloud {
         Ok(found)
     }
 
-    /// The stored form of `message`, sent by this user.
-    pub fn envelope(&self, message: &OutgoingMessage) -> Envelope {
+    /// The stored form of `message`, sent by this user, whose ID is `uid`.
+    fn envelope(&self, message: &OutgoingMessage, uid: String) -> Envelope {
         Envelope {
-            from: self.uid.clone(),
+            from: uid,
             from_email: self.account.clone(),
             from_name: message.from_name.clone(),
             to: message.to.iter().map(|address| base_address(address)).collect(),
@@ -259,7 +271,7 @@ impl Cloud {
     /// Delivers `message` into the inboxes of `recipient_uids` and the
     /// user's sent folder, in one update.
     pub async fn send(&self, message: &OutgoingMessage, recipient_uids: &[String]) -> Result<()> {
-        let update = firebase::fan_out(&self.envelope(message), &new_push_id(), recipient_uids);
+        let update = firebase::fan_out(&self.envelope(message, self.uid().await?), &new_push_id(), recipient_uids);
         self.request(Method::PATCH, "", None, Some(&update)).await.map(drop)
     }
 
@@ -267,8 +279,9 @@ impl Cloud {
     pub async fn recent(&self, limit: usize) -> Result<Vec<ChatMessage>> {
         let query = KeyQuery { start_at: None, limit_to_last: Some(limit) };
         let mut entries: Vec<(String, Envelope)> = Vec::new();
+        let uid = self.uid().await?;
         for folder in ["inbox", "sent"] {
-            let found = self.request(Method::GET, &format!("{folder}/{}", self.uid), Some(&query), None).await?;
+            let found = self.request(Method::GET, &format!("{folder}/{uid}"), Some(&query), None).await?;
             if let Value::Object(map) = found {
                 entries.extend(map.into_iter().filter_map(|(id, entry)| Some((id, serde_json::from_value(entry).ok()?))));
             }
@@ -321,11 +334,12 @@ impl Cloud {
         on_event: &mut dyn FnMut(WatchEvent<'_>),
     ) -> Result<()> {
         let token = self.id_token().await?;
+        let uid = self.uid().await?;
         let query = match last_seen {
             Some(id) => KeyQuery { start_at: Some(id.clone()), limit_to_last: None },
             None => KeyQuery { start_at: None, limit_to_last: Some(1) },
         };
-        let url = self.config.query_url(&format!("inbox/{}", self.uid), &token, &query);
+        let url = self.config.query_url(&format!("inbox/{uid}"), &token, &query);
         let mut response = self
             .stream_http
             .get(url)

@@ -61,6 +61,8 @@ fn run(cli: Cli) -> Result<()> {
         None => Settings::default(),
     };
     let path = config_path.as_deref();
+    // The account in use, when one is known, decides which nickname is shown.
+    settings.active_account = cli.resolve_account(settings.account.clone()).ok();
 
     // Commands that manage saved data name everything they need, so they run
     // without a default account.
@@ -68,7 +70,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Remove { target } => return remove(target, &mut settings, path),
         Command::Add { nickname, address, no_hello } => {
             // The invitation needs an account; without one the friend is still saved.
-            let account = cli.resolve_account(settings.account.clone()).ok();
+            let account = settings.active_account.clone();
             return add(nickname, address, !*no_hello, account.as_deref(), &mut settings, path);
         }
         Command::Group { name, members } => return group(name, members, &mut settings, path),
@@ -81,9 +83,14 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     let account = cli.resolve_account(settings.account.clone())?;
+    settings.active_account = Some(account.clone());
     match &cli.command {
-        Command::Setup { name, firebase: true, .. } => setup_firebase(&account, name.as_deref(), &mut settings, path),
-        Command::Setup { name, firebase: false, .. } => setup(&account, name.as_deref(), &mut settings, path),
+        Command::Setup { name, firebase: true, make_default, .. } => {
+            setup_firebase(&account, name.as_deref(), *make_default, &mut settings, path)
+        }
+        Command::Setup { name, firebase: false, make_default, .. } => {
+            setup(&account, name.as_deref(), *make_default, &mut settings, path)
+        }
         Command::Send { to, message } => {
             runtime()?.block_on(send(&account, &settings, to, &Command::message_text(message)))
         }
@@ -126,6 +133,9 @@ fn add(
     settings: &mut Settings,
     path: Option<&Path>,
 ) -> Result<()> {
+    if let Some(account) = account {
+        refuse_own_address(address, account)?;
+    }
     let new_address = contacts::nickname_for(settings, address).is_none();
     println!("{}", save_friend(settings, nickname, address, path)?);
     if !hello || !new_address {
@@ -148,6 +158,14 @@ fn add(
     Ok(())
 }
 
+/// Refuses to save the user's own address as a friend.
+fn refuse_own_address(address: &str, account: &str) -> Result<()> {
+    if config::base_address(address) == config::base_address(account) {
+        bail!("{} is your own address ({account}); friends are the people you chat with", address.trim());
+    }
+    Ok(())
+}
+
 /// Describes who a message reached and how, for example
 /// `bob+hermes@example.com` or `bob+hermes@example.com on Hermes and
 /// carol+hermes@example.com by Gmail`.
@@ -164,7 +182,7 @@ fn delivery_summary(delivery: &Delivery) -> String {
 /// Builds an invitation or acceptance from `account` to `address`.
 fn notice(account: &str, settings: &Settings, address: &str, kind: message::Kind) -> Result<OutgoingMessage> {
     let recipients = contacts::Recipients { addresses: vec![config::plus_address(address.trim())?], group: None };
-    let sender = settings.name.clone().unwrap_or_else(|| account.to_owned());
+    let sender = settings.own_name().map_or_else(|| account.to_owned(), str::to_owned);
     let body = match kind {
         message::Kind::Accept => invite::accept_text(&sender),
         message::Kind::Invite | message::Kind::Chat => invite::invite_text(&sender, account),
@@ -308,12 +326,11 @@ fn remove(target: &str, settings: &mut Settings, path: Option<&Path>) -> Result<
             firebase_sign_in: secrets::remove(&secrets::firebase_entry_for(target)?)?,
             default_account,
         };
+        let had_name = settings.names.remove(&config::base_address(target)).is_some();
         if default_account {
             settings.account = None;
-            // The Firebase user ID belongs to the default account's sign-in.
-            if let Some(firebase) = settings.firebase.as_mut() {
-                firebase.uid = None;
-            }
+        }
+        if default_account || had_name {
             save(settings, path)?;
         }
         removal_summary(target, removal)
@@ -394,29 +411,55 @@ fn prompt_nickname(current: Option<&str>) -> Result<Option<String>> {
 
 /// Saves the app password in the keyring and remembers `account` and the
 /// user's nickname in the settings file.
-fn setup(account: &str, name: Option<&str>, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+fn setup(account: &str, name: Option<&str>, make_default: bool, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
     println!("Account: {account}");
     let name = match name {
         Some(name) => Some(contacts::validate_display_name(name)?),
-        None => prompt_nickname(settings.name.as_deref())?,
+        None => prompt_nickname(settings.own_name())?,
     };
     println!("Create an app password named \"Hermes\" in your Google Account (2-Step Verification must be on).");
     let password = rpassword::prompt_password("App password: ").context("could not read the password")?;
     let entry = secrets::entry_for(account)?;
     secrets::store(&entry, &password)?;
     println!("Saved in the system keyring. The login is checked the first time you run `hermes send` or `hermes inbox`.");
+    remember_account(settings, account, name, make_default, path)
+}
 
-    settings.account = Some(account.to_owned());
-    if name.is_some() {
-        settings.name = name;
+/// Records `account` and its nickname after setup, and says how to use it.
+///
+/// The first account set up becomes the default. A later one becomes the
+/// default only with `--default`; otherwise the default stays as it was and
+/// the new account is used with `--account` or `HERMES_ACCOUNT`.
+fn remember_account(
+    settings: &mut Settings,
+    account: &str,
+    name: Option<String>,
+    make_default: bool,
+    path: Option<&Path>,
+) -> Result<()> {
+    let is_default = make_default || settings.account.is_none() || settings.is_default(account);
+    if is_default {
+        settings.make_default(account);
     }
-    match path {
-        Some(path) => {
-            settings.save(path)?;
-            let shown = settings.name.as_deref().unwrap_or("(no nickname)");
-            println!("Saved {account} as your default account and {shown} as your nickname in {}.", path.display());
-        }
-        None => println!("No user configuration folder found; pass --account with each command."),
+    if let Some(name) = name {
+        settings.set_own_name(account, name);
+    }
+    let Some(path) = path else {
+        println!("No user configuration folder found; pass --account with each command.");
+        return Ok(());
+    };
+    settings.save(path)?;
+    let shown = settings.own_name().unwrap_or("(no nickname)").to_owned();
+    if is_default {
+        println!("Saved {account} as your default account and {shown} as its nickname in {}.", path.display());
+    } else {
+        let current = settings.account.as_deref().unwrap_or_default();
+        println!("Saved {shown} as the nickname of {account} in {}.", path.display());
+        println!(
+            "Your default account stays {current}. To use {account}, add --account {account} to a command, or for \
+             one window run `set HERMES_ACCOUNT={account}` in cmd (`$env:HERMES_ACCOUNT = \"{account}\"` in \
+             PowerShell). `hermes setup {account} --default` makes it the default."
+        );
     }
     Ok(())
 }
@@ -426,7 +469,13 @@ fn setup(account: &str, name: Option<&str>, settings: &mut Settings, path: Optio
 ///
 /// The Hermes password is used only here. Firebase answers with a refresh
 /// token, which is kept in the system keyring; the password is not stored.
-fn setup_firebase(account: &str, name: Option<&str>, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+fn setup_firebase(
+    account: &str,
+    name: Option<&str>,
+    make_default: bool,
+    settings: &mut Settings,
+    path: Option<&Path>,
+) -> Result<()> {
     let section = settings.firebase.clone().unwrap_or_default();
     let Some(project) = firebase::resolve_config(
         section.api_key.as_deref(),
@@ -443,7 +492,7 @@ fn setup_firebase(account: &str, name: Option<&str>, settings: &mut Settings, pa
     println!("Account: {email}");
     let name = match name {
         Some(name) => Some(contacts::validate_display_name(name)?),
-        None => prompt_nickname(settings.name.as_deref())?,
+        None => prompt_nickname(settings.own_name())?,
     };
 
     let auth = cloud::Auth::new(project.clone())?;
@@ -502,26 +551,14 @@ fn setup_firebase(account: &str, name: Option<&str>, settings: &mut Settings, pa
     println!("{email} is verified.");
 
     secrets::store_token(&secrets::firebase_entry_for(account)?, &tokens.refresh_token)?;
-    let cloud = cloud::Cloud::open(project, account, &tokens.uid)?
+    let cloud = cloud::Cloud::open(project, account)?
         .context("the sign-in was saved but could not be read back from the keyring")?;
     let found = rt.block_on(async {
         cloud.register().await?;
         cloud.sync_contacts(&contacts::friend_addresses(settings)).await
     })?;
 
-    settings.account = Some(account.to_owned());
-    if name.is_some() {
-        settings.name = name;
-    }
-    settings.firebase = Some(config::FirebaseSettings { uid: Some(tokens.uid), ..section });
-    match path {
-        Some(path) => {
-            settings.save(path)?;
-            let shown = settings.name.as_deref().unwrap_or("(no nickname)");
-            println!("Saved {account} as your default account and {shown} as your nickname in {}.", path.display());
-        }
-        None => println!("No user configuration folder found; pass --account with each command."),
-    }
+    remember_account(settings, account, name, make_default, path)?;
     println!("Signed in to Hermes. {found} of your saved friends already use it; messages to them go through Hermes.");
     Ok(())
 }
@@ -545,7 +582,7 @@ fn wait_for_enter() -> Result<bool> {
 fn outgoing_message(account: &str, settings: &Settings, recipients: &contacts::Recipients, body: &str) -> OutgoingMessage {
     OutgoingMessage {
         from: account.to_owned(),
-        from_name: settings.name.clone(),
+        from_name: settings.own_name().map(str::to_owned),
         to: recipients.addresses.clone(),
         group: recipients.group.clone(),
         body: body.to_owned(),
@@ -745,6 +782,10 @@ async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::Unbounde
                 Err(error) => console.error(&format!("error: {error:#}")),
             },
             chat::Input::AddFriend { nickname, address } => {
+                if let Err(error) = refuse_own_address(&address, account) {
+                    console.error(&format!("error: {error:#}"));
+                    continue;
+                }
                 let new_address = contacts::nickname_for(&settings.borrow(), &address).is_none();
                 match save_friend(&mut settings.borrow_mut(), &nickname, &address, path) {
                     Ok(line) => console.line(&line),

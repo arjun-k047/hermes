@@ -35,11 +35,13 @@ pub struct Delivery {
 }
 
 impl Carrier {
-    /// Opens whatever `account` has set up: Firebase when it has signed in
-    /// and the project is known, Gmail when an app password is saved.
+    /// Opens whatever `account` has set up: Firebase when a Hermes sign-in
+    /// is saved for it and the project is known, Gmail when an app password
+    /// is saved. Each account uses only its own sign-in and password.
     pub fn open(account: &str, settings: &Settings) -> Result<Self> {
-        let cloud = match settings.firebase_uid() {
-            Some(uid) => {
+        let signed_in = secrets::load_optional(&secrets::firebase_entry_for(account)?)?.is_some();
+        let cloud = match signed_in {
+            true => {
                 let section = settings.firebase.as_ref();
                 let Some(config) = firebase::resolve_config(
                     section.and_then(|firebase| firebase.api_key.as_deref()),
@@ -51,9 +53,9 @@ impl Carrier {
                          project; add api_key and database_url under [firebase] in the settings file"
                     );
                 };
-                Cloud::open(config?, account, uid)?
+                Cloud::open(config?, account)?
             }
-            None => None,
+            false => None,
         };
         let gmail = secrets::load_optional(&secrets::entry_for(account)?)?
             .map(|password| GmailTransport::new(account, password));

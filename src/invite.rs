@@ -96,7 +96,7 @@ pub fn free_nickname(settings: &Settings, wanted: &str) -> String {
 /// The line `hermes invite` prints for a friend to run.
 pub fn invite_command(settings: &Settings, account: &str) -> Result<String> {
     let address = config::plus_address(account.trim())?;
-    let nickname = suggest_nickname(settings.name.as_deref(), account);
+    let nickname = suggest_nickname(settings.own_name(), account);
     Ok(format!("hermes add {nickname} {address}"))
 }
 

@@ -34,6 +34,10 @@ pub enum Command {
         /// instead of saving a Gmail app password.
         #[arg(long)]
         firebase: bool,
+        /// Make this the default account even if another one is saved. The
+        /// first account set up becomes the default without it.
+        #[arg(long = "default")]
+        make_default: bool,
     },
     /// Send one chat message; the rest of the line is the message.
     #[command(visible_alias = "s")]
@@ -193,16 +197,20 @@ mod tests {
     #[test]
     fn setup_takes_address_and_optional_name() {
         let cli = parse(&["hermes", "setup", "alice@example.com"]);
-        assert_eq!(cli.command, Command::Setup { address: Some("alice@example.com".into()), name: None, firebase: false });
+        assert_eq!(cli.command, Command::Setup { address: Some("alice@example.com".into()), name: None, firebase: false, make_default: false });
         assert_eq!(cli.resolve_account(None).unwrap(), "alice@example.com");
         let named = parse(&["hermes", "setup", "alice@example.com", "--name", "Alice Liddell"]);
         assert_eq!(
             named.command,
-            Command::Setup { address: Some("alice@example.com".into()), name: Some("Alice Liddell".into()), firebase: false }
+            Command::Setup { address: Some("alice@example.com".into()), name: Some("Alice Liddell".into()), firebase: false, make_default: false }
         );
         assert_eq!(
             parse(&["hermes", "setup", "alice@example.com", "--firebase"]).command,
-            Command::Setup { address: Some("alice@example.com".into()), name: None, firebase: true }
+            Command::Setup { address: Some("alice@example.com".into()), name: None, firebase: true, make_default: false }
+        );
+        assert_eq!(
+            parse(&["hermes", "setup", "alice@example.com", "--firebase", "--default"]).command,
+            Command::Setup { address: Some("alice@example.com".into()), name: None, firebase: true, make_default: true }
         );
     }
 
