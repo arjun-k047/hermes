@@ -91,7 +91,7 @@ impl Cli {
             _ => None,
         };
         let Some(account) = positional.or_else(|| self.account.clone()).or(saved) else {
-            bail!("no account set; run `hermes setup you@gmail.com` once, or pass --account");
+            bail!("no account set; run `hermes setup you@example.com` once, or pass --account");
         };
         let account = account.trim().to_owned();
         config::validate_address(&account)?;
