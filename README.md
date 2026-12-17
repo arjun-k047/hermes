@@ -4,6 +4,8 @@ Hermes is a terminal messenger that carries plain-text chat messages, one-to-one
 
 **Status:** an early command-line prototype. It sends and lists chat messages and supports nicknames, friends and group messages; see [Roadmap](#roadmap) for what is not built yet.
 
+> **Note:** messages are currently sent as ordinary, unencrypted email, so your mail provider can read them. End-to-end encryption is planned.
+
 ## How it works
 
 - Messages are sent over SMTP and read over IMAP, both with implicit TLS (rustls with the Mozilla root store).
@@ -64,7 +66,7 @@ Names and message text from other people are shown with control characters remov
 
 - The app password is stored only in the operating system keyring (Windows Credential Manager or the Secret Service on Linux). It is never written to a file or printed.
 - An app password grants access to the whole mailbox. It can be revoked at any time from your Google Account.
-- Messages are **not encrypted**: the mail provider stores them as readable text. Treat Hermes chat like ordinary email.
+- Messages are currently sent as ordinary, **unencrypted** email: the mail provider can read them and stores them as readable text. Treat Hermes chat like ordinary email until OpenPGP encryption is added (see [Roadmap](#roadmap)).
 
 ## Building
 
@@ -86,3 +88,7 @@ Not built yet, roughly in order:
 3. Published Linux and Windows release builds with checksums.
 4. OpenPGP end-to-end encryption.
 5. Hermes 2: an optional real-time relay for near-instant delivery, with email as the fallback.
+
+## License
+
+Hermes is released under the [MIT License](LICENSE).
