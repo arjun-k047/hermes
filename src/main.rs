@@ -10,7 +10,10 @@
 //! - `hermes watch` (alias `w`) stays open as a chat window: it prints new
 //!   messages from friends as they arrive, using IMAP IDLE, and sends lines
 //!   typed into the same window,
-//! - `hermes add`, `hermes friends` and `hermes group` manage friends and groups,
+//! - `hermes add`, `hermes friends` and `hermes group` manage friends and
+//!   groups; `hermes add` also sends the new friend an invitation,
+//! - `hermes invite`, `hermes requests`, `hermes accept` and `hermes ignore`
+//!   handle invitations and chat requests (see [`invite`]),
 //! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
 //!   or an address's saved app password and default-account setting.
 
@@ -19,6 +22,7 @@ mod cli;
 mod config;
 mod console;
 mod contacts;
+mod invite;
 mod message;
 mod secrets;
 mod transport;
@@ -57,8 +61,13 @@ fn run(cli: Cli) -> Result<()> {
     // without a default account.
     match &cli.command {
         Command::Remove { target } => return remove(target, &mut settings, path),
-        Command::Add { nickname, address } => return add(nickname, address, &mut settings, path),
+        Command::Add { nickname, address, no_hello } => {
+            // The invitation needs an account; without one the friend is still saved.
+            let account = cli.resolve_account(settings.account.clone()).ok();
+            return add(nickname, address, !*no_hello, account.as_deref(), &mut settings, path);
+        }
         Command::Group { name, members } => return group(name, members, &mut settings, path),
+        Command::Ignore { address } => return ignore(address, &mut settings, path),
         Command::Friends => {
             view::friends_listing(&settings).iter().for_each(|line| println!("{line}"));
             return Ok(());
@@ -74,7 +83,20 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Inbox { limit } => runtime()?.block_on(inbox(&account, &settings, *limit)),
         Command::Watch { quiet, all } => runtime()?.block_on(watch(&account, &settings, path, !*quiet, *all)),
-        Command::Remove { .. } | Command::Add { .. } | Command::Group { .. } | Command::Friends => {
+        Command::Invite => {
+            println!("Send this line to a friend. When they run it, you get their chat request:");
+            println!("  {}", invite::invite_command(&settings, &account)?);
+            Ok(())
+        }
+        Command::Requests { limit } => runtime()?.block_on(requests(&account, &settings, *limit)),
+        Command::Accept { address, name } => {
+            runtime()?.block_on(accept(&account, address, name.as_deref(), &mut settings, path))
+        }
+        Command::Remove { .. }
+        | Command::Add { .. }
+        | Command::Group { .. }
+        | Command::Ignore { .. }
+        | Command::Friends => {
             unreachable!("handled above")
         }
     }
@@ -88,10 +110,130 @@ fn save(settings: &Settings, path: Option<&Path>) -> Result<()> {
     settings.save(path)
 }
 
-/// Saves a friend for `hermes add`.
-fn add(nickname: &str, address: &str, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+/// Saves a friend for `hermes add` and, when `hello` is set and the address
+/// is new, sends them an invitation from `account`.
+fn add(
+    nickname: &str,
+    address: &str,
+    hello: bool,
+    account: Option<&str>,
+    settings: &mut Settings,
+    path: Option<&Path>,
+) -> Result<()> {
+    let new_address = contacts::nickname_for(settings, address).is_none();
     println!("{}", save_friend(settings, nickname, address, path)?);
+    if !hello || !new_address {
+        return Ok(());
+    }
+    let Some(account) = account else {
+        println!("No invitation was sent because no account is set up; run `hermes setup` first.");
+        return Ok(());
+    };
+    let outgoing = notice(account, settings, address, message::Kind::Invite)?;
+    let sent = secrets::entry_for(account)
+        .and_then(|entry| secrets::load(&entry, account))
+        .and_then(|password| runtime()?.block_on(GmailTransport::new(account, password).send(&outgoing)));
+    sent.context("the friend was saved, but the invitation could not be sent")?;
+    println!("Sent an invitation to {}.", outgoing.to.join(", "));
     Ok(())
+}
+
+/// Builds an invitation or acceptance from `account` to `address`.
+fn notice(account: &str, settings: &Settings, address: &str, kind: message::Kind) -> Result<OutgoingMessage> {
+    let recipients = contacts::Recipients { addresses: vec![config::plus_address(address.trim())?], group: None };
+    let sender = settings.name.clone().unwrap_or_else(|| account.to_owned());
+    let body = match kind {
+        message::Kind::Accept => invite::accept_text(&sender),
+        message::Kind::Invite | message::Kind::Chat => invite::invite_text(&sender, account),
+    };
+    Ok(OutgoingMessage { kind, ..outgoing_message(account, settings, &recipients, &body) })
+}
+
+/// IMAP search for invitations.
+fn invitation_criteria() -> String {
+    format!("HEADER {} invite", message::KIND_HEADER)
+}
+
+/// Lists chat requests for `hermes requests`.
+async fn requests(account: &str, settings: &Settings, limit: usize) -> Result<()> {
+    let password = secrets::load(&secrets::entry_for(account)?, account)?;
+    let invitations = GmailTransport::new(account, password).recent(limit, &invitation_criteria()).await?;
+    let pending = invite::pending_requests(&invitations, settings, account);
+    if pending.is_empty() {
+        println!("No chat requests.");
+    }
+    for request in &pending {
+        println!("{}", invite::request_line(request, false));
+    }
+    Ok(())
+}
+
+/// Accepts a chat request for `hermes accept`: saves the sender as a friend
+/// and sends them an acceptance.
+///
+/// Without `--name`, the nickname comes from the display name on the latest
+/// request, when it can be read, or from the address.
+async fn accept(
+    account: &str,
+    address: &str,
+    nickname: Option<&str>,
+    settings: &mut Settings,
+    path: Option<&Path>,
+) -> Result<()> {
+    let password = secrets::load(&secrets::entry_for(account)?, account)?;
+    let transport = GmailTransport::new(account, password);
+    let known_name = match nickname {
+        Some(_) => None,
+        None => transport.recent(50, &invitation_criteria()).await.ok().and_then(|invitations| {
+            let sender = config::base_address(address);
+            invite::pending_requests(&invitations, settings, account)
+                .into_iter()
+                .find(|request| request.address == sender)
+                .and_then(|request| request.name)
+        }),
+    };
+    let saved = save_acceptance(settings, address, nickname, known_name.as_deref(), path)?;
+    println!("{saved}");
+    let outgoing = notice(account, settings, address, message::Kind::Accept)?;
+    transport.send(&outgoing).await.context("the friend was saved, but the acceptance could not be sent")?;
+    println!("Sent an acceptance, so the chat opens on their side too.");
+    Ok(())
+}
+
+/// Accepts a request, writes the settings file, and returns the line to show.
+/// Shared by `hermes accept` and the watch window's `/accept`.
+fn save_acceptance(
+    settings: &mut Settings,
+    address: &str,
+    nickname: Option<&str>,
+    known_name: Option<&str>,
+    path: Option<&Path>,
+) -> Result<String> {
+    let mut updated = settings.clone();
+    let nickname = invite::accept(&mut updated, address, nickname, known_name)?;
+    save(&updated, path)?;
+    *settings = updated;
+    Ok(format!("Accepted {}; saved as friend {nickname}.", config::base_address(address)))
+}
+
+/// Hides chat requests from an address for `hermes ignore`.
+fn ignore(address: &str, settings: &mut Settings, path: Option<&Path>) -> Result<()> {
+    println!("{}", save_ignored(settings, address, path)?);
+    Ok(())
+}
+
+/// Adds an address to the ignore list, writes the settings file, and returns
+/// the line to show. Shared by `hermes ignore` and the watch window's `/ignore`.
+fn save_ignored(settings: &mut Settings, address: &str, path: Option<&Path>) -> Result<String> {
+    let mut updated = settings.clone();
+    let added = invite::ignore(&mut updated, address)?;
+    let address = config::base_address(address);
+    if !added {
+        return Ok(format!("Requests from {address} were already hidden."));
+    }
+    save(&updated, path)?;
+    *settings = updated;
+    Ok(format!("Requests from {address} are now hidden."))
 }
 
 /// Adds or updates a friend, writes the settings file, and returns the line
@@ -250,6 +392,7 @@ fn outgoing_message(account: &str, settings: &Settings, recipients: &contacts::R
         message_id: message::new_message_id(account),
         in_reply_to: None,
         date: unix_now(),
+        kind: message::Kind::Chat,
     }
 }
 
@@ -268,14 +411,15 @@ async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Resul
 
 /// Prints up to `limit` of the most recent chat messages for `account`, oldest first.
 ///
-/// Hermes mail is listed from anyone; ordinary mail only when it comes from a
-/// saved friend, which is how replies written in a mail app appear.
+/// Only mail from saved friends is listed (Hermes mail, and replies written
+/// in a mail app), plus the user's own chat mail. Chat requests found among
+/// the recent mail are counted at the end.
 async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
     let criteria = watch::chat_criteria(&contacts::friend_addresses(settings));
-    let messages: Vec<_> = GmailTransport::new(account, password)
-        .recent(limit, &criteria)
-        .await?
+    let found = GmailTransport::new(account, password).recent(limit, &criteria).await?;
+    let pending = invite::pending_requests(&found, settings, account);
+    let messages: Vec<_> = found
         .into_iter()
         .filter(|message| watch::shown_in_inbox(message, settings, account))
         .collect();
@@ -285,16 +429,23 @@ async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     for message in &messages {
         println!("{}", view::inbox_line(message, settings, account));
     }
+    match pending.len() {
+        0 => {}
+        1 => println!("1 chat request is waiting; `hermes requests` shows it."),
+        count => println!("{count} chat requests are waiting; `hermes requests` shows them."),
+    }
     Ok(())
 }
 
 /// Prints new chat messages as they arrive and sends lines typed in the same
 /// window, until `/quit` or Ctrl+C.
 ///
-/// Only messages from saved friends are shown unless `show_all` is set;
-/// `bell` rings the terminal bell after each message shown. When standard
-/// input is not a terminal, typed input is not read and the window only
-/// watches.
+/// Only messages from saved friends are shown; an invitation from anyone else
+/// is shown once as a chat request, answered with `/accept` or `/ignore`.
+/// `bell` rings the terminal bell after each message or request shown. When
+/// standard input is not a terminal, typed input is not read and the window
+/// only watches. `old_all_flag` reports a `--all` from earlier versions,
+/// which no longer has an effect.
 ///
 /// Everything the window prints goes through one [`console::Console`], so a
 /// message that arrives while a line is being typed appears above it and the
@@ -309,14 +460,20 @@ async fn watch(
     settings: &Settings,
     path: Option<&Path>,
     bell: bool,
-    show_all: bool,
+    old_all_flag: bool,
 ) -> Result<()> {
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
     let transport = GmailTransport::new(account, password);
-    if !show_all && settings.friends.is_empty() {
-        println!("No friends saved yet, so no messages will be shown; add one with /add, or use --all.");
+    if old_all_flag {
+        println!("--all no longer has an effect: chat requests from people you have not accepted appear here anyway.");
+    }
+    if settings.friends.is_empty() {
+        println!("No friends saved yet; add one with /add, or accept a chat request when one arrives.");
     }
     let settings = RefCell::new(settings.clone());
+    // Requests shown in this window, so each is shown once and /accept can
+    // use the name it carried.
+    let requests: RefCell<Vec<invite::Request>> = RefCell::new(Vec::new());
 
     let interactive = std::io::stdin().is_terminal();
     let (lines_tx, mut lines_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -333,16 +490,23 @@ async fn watch(
             if connected_before {
                 console.line("Reconnected.");
             } else {
-                let who = if show_all { "anyone" } else { "your friends" };
                 let stop = if interactive { "/quit or Ctrl+C" } else { "Ctrl+C" };
-                console.line(&format!("Watching {folder} for new messages from {who}. {stop} stops."));
+                console.line(&format!("Watching {folder} for new messages from your friends. {stop} stops."));
                 connected_before = true;
             }
         }
         watch::WatchEvent::Message(message) => {
             let settings = settings.borrow();
-            if watch::should_show(message, &settings, show_all, account) {
+            if watch::should_show(message, &settings, account) {
                 console.line(&watch::notification(&view::inbox_line(message, &settings, account), bell));
+            } else if let Some(request) =
+                invite::pending_requests(std::slice::from_ref(message), &settings, account).pop()
+            {
+                let mut seen = requests.borrow_mut();
+                if !seen.iter().any(|known| known.address == request.address) {
+                    console.line(&watch::notification(&invite::request_line(&request, interactive), bell));
+                    seen.push(request);
+                }
             }
         }
         watch::WatchEvent::Disconnected { error, retry_in } => {
@@ -363,7 +527,7 @@ async fn watch(
     let criteria = || watch::chat_criteria(&contacts::friend_addresses(&settings.borrow()));
     tokio::select! {
         watched = transport.watch(&criteria, &mut on_event) => watched?,
-        chatted = chat_input(&transport, account, &settings, path, &console, &mut lines_rx), if interactive => chatted,
+        chatted = chat_input(&transport, account, &settings, &requests, path, &console, &mut lines_rx), if interactive => chatted,
     }
     console.line("Stopped watching.");
     Ok(())
@@ -377,6 +541,7 @@ async fn chat_input(
     transport: &GmailTransport,
     account: &str,
     settings: &RefCell<Settings>,
+    requests: &RefCell<Vec<invite::Request>>,
     path: Option<&Path>,
     console: &console::Console,
     lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -401,11 +566,50 @@ async fn chat_input(
                 Err(error) => console.error(&format!("error: {error:#}")),
             },
             chat::Input::AddFriend { nickname, address } => {
+                let new_address = contacts::nickname_for(&settings.borrow(), &address).is_none();
                 match save_friend(&mut settings.borrow_mut(), &nickname, &address, path) {
                     Ok(line) => console.line(&line),
-                    Err(error) => console.error(&format!("error: {error:#}")),
+                    Err(error) => {
+                        console.error(&format!("error: {error:#}"));
+                        continue;
+                    }
+                }
+                if new_address {
+                    send_notice(transport, account, settings, &address, message::Kind::Invite, console).await;
                 }
             }
+            chat::Input::Accept { address, nickname } => {
+                let sender = config::base_address(&address);
+                let known_name = requests
+                    .borrow()
+                    .iter()
+                    .find(|request| request.address == sender)
+                    .and_then(|request| request.name.clone());
+                let saved = save_acceptance(
+                    &mut settings.borrow_mut(),
+                    &address,
+                    nickname.as_deref(),
+                    known_name.as_deref(),
+                    path,
+                );
+                match saved {
+                    Ok(line) => console.line(&line),
+                    Err(error) => {
+                        console.error(&format!("error: {error:#}"));
+                        continue;
+                    }
+                }
+                requests.borrow_mut().retain(|request| request.address != sender);
+                send_notice(transport, account, settings, &address, message::Kind::Accept, console).await;
+            }
+            chat::Input::Ignore(address) => match save_ignored(&mut settings.borrow_mut(), &address, path) {
+                Ok(line) => {
+                    let sender = config::base_address(&address);
+                    requests.borrow_mut().retain(|request| request.address != sender);
+                    console.line(&line);
+                }
+                Err(error) => console.error(&format!("error: {error:#}")),
+            },
             chat::Input::SetGroup { name, members } => {
                 match save_group(&mut settings.borrow_mut(), &name, &members, path) {
                     Ok(line) => console.line(&line),
@@ -443,6 +647,31 @@ async fn chat_input(
     }
 }
 
+/// Sends an invitation or acceptance to `address` from the watch window and
+/// reports the outcome there. The settings are borrowed only to build the
+/// mail, not while it is sent.
+async fn send_notice(
+    transport: &GmailTransport,
+    account: &str,
+    settings: &RefCell<Settings>,
+    address: &str,
+    kind: message::Kind,
+    console: &console::Console,
+) {
+    let outgoing = match notice(account, &settings.borrow(), address, kind) {
+        Ok(outgoing) => outgoing,
+        Err(error) => return console.error(&format!("error: {error:#}")),
+    };
+    match transport.send(&outgoing).await {
+        Ok(()) if kind == message::Kind::Accept => console.line("Sent an acceptance, so the chat opens on their side too."),
+        Ok(()) => console.line(&format!("Sent an invitation to {}.", outgoing.to.join(", "))),
+        Err(error) => {
+            let what = if kind == message::Kind::Accept { "acceptance" } else { "invitation" };
+            console.error(&format!("error: the friend was saved, but the {what} could not be sent: {error:#}"));
+        }
+    }
+}
+
 /// Returns the current time as a Unix timestamp in seconds, or 0 if the clock is before 1970.
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -453,7 +682,7 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{outgoing_message, removal_summary, save_friend, save_group};
+    use super::{notice, outgoing_message, removal_summary, save_acceptance, save_friend, save_group, save_ignored};
     use crate::config::Settings;
     use crate::message::{self, ChatMessage};
     use crate::{chat, contacts, view, watch};
@@ -480,6 +709,7 @@ mod tests {
             in_reply_to: None,
             date: None,
             hermes: true,
+            kind: message::Kind::Chat,
         }
     }
 
@@ -487,12 +717,12 @@ mod tests {
     fn added_friend_counts_at_once_and_is_saved() {
         let path = temp_config("add");
         let mut settings = Settings::default();
-        assert!(!watch::should_show(&message_from("joel@example.com"), &settings, false, "alice@example.com"));
+        assert!(!watch::should_show(&message_from("joel@example.com"), &settings, "alice@example.com"));
 
         let line = save_friend(&mut settings, "Joel", "joel@example.com", Some(&path)).unwrap();
         assert_eq!(line, "Added friend joel (joel@example.com).");
         assert!(
-            watch::should_show(&message_from("joel@example.com"), &settings, false, "alice@example.com"),
+            watch::should_show(&message_from("joel@example.com"), &settings, "alice@example.com"),
             "incoming filter"
         );
         assert_eq!(contacts::friend_addresses(&settings), vec!["joel@example.com".to_owned()], "searched for plain replies");
@@ -506,6 +736,52 @@ mod tests {
         let line = save_friend(&mut settings, "joel", "joel.k@example.com", Some(&path)).unwrap();
         assert_eq!(line, "Updated friend joel (joel.k@example.com).");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn accepted_request_is_saved_and_shown_at_once() {
+        let path = temp_config("accept");
+        let mut settings = Settings::default();
+        settings.ignored.insert("joel@example.com".into());
+        let line = save_acceptance(&mut settings, "Joel+hermes@example.com", None, Some("Joel"), Some(&path)).unwrap();
+        assert_eq!(line, "Accepted joel@example.com; saved as friend joel.");
+        assert!(watch::should_show(&message_from("joel@example.com"), &settings, "alice@example.com"));
+        assert_eq!(Settings::load(&path).unwrap(), settings, "written to the settings file");
+
+        assert!(save_acceptance(&mut settings, "joel@example.com", None, None, Some(&path)).is_err(), "already a friend");
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn ignored_address_is_saved_once() {
+        let path = temp_config("ignore");
+        let mut settings = Settings::default();
+        assert_eq!(
+            save_ignored(&mut settings, "Mallory@example.com", Some(&path)).unwrap(),
+            "Requests from mallory@example.com are now hidden."
+        );
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+        assert_eq!(
+            save_ignored(&mut settings, "mallory@example.com", Some(&path)).unwrap(),
+            "Requests from mallory@example.com were already hidden."
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn notices_go_to_the_plus_address_with_their_kind() {
+        let settings = Settings { name: Some("Alice".into()), ..Settings::default() };
+        let invitation = notice("alice@example.com", &settings, "bob@example.com", message::Kind::Invite).unwrap();
+        assert_eq!(invitation.to, vec!["bob+hermes@example.com".to_owned()]);
+        assert_eq!(invitation.kind, message::Kind::Invite);
+        assert!(invitation.body.contains("hermes accept alice@example.com"), "{}", invitation.body);
+        let parsed = message::parse(&message::build(&invitation).unwrap()).unwrap();
+        assert_eq!(parsed.kind, message::Kind::Invite);
+
+        let acceptance = notice("alice@example.com", &settings, "bob@example.com", message::Kind::Accept).unwrap();
+        assert_eq!(acceptance.kind, message::Kind::Accept);
+        assert!(acceptance.body.starts_with("Alice accepted"), "{}", acceptance.body);
     }
 
     #[test]

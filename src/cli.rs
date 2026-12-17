@@ -54,15 +54,41 @@ pub enum Command {
         /// Do not ring the terminal bell for new messages.
         #[arg(long, short = 'q')]
         quiet: bool,
-        /// Show messages from anyone, not only saved friends and group members.
-        #[arg(long)]
+        /// No longer has an effect: messages are shown only from accepted
+        /// friends, and chat requests from anyone else appear in the window.
+        #[arg(long, hide = true)]
         all: bool,
     },
-    /// Save a friend under a nickname, or change the address of an existing one.
+    /// Save a friend under a nickname and send them an invitation, or change
+    /// the address of an existing friend.
     Add {
         /// Short name to use instead of the address, for example bob.
         nickname: String,
         /// The friend's full address.
+        address: String,
+        /// Save the friend without sending an invitation mail.
+        #[arg(long)]
+        no_hello: bool,
+    },
+    /// Print the line a friend runs to add you; you then get their chat request.
+    Invite,
+    /// List chat requests from people you have not accepted yet.
+    Requests {
+        /// Number of most recent invitations to look through.
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: usize,
+    },
+    /// Accept a chat request: save the sender as a friend and let them know.
+    Accept {
+        /// The address the request came from.
+        address: String,
+        /// Nickname to save them under. Taken from their name if not given.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Hide all chat requests from an address.
+    Ignore {
+        /// The address to ignore.
         address: String,
     },
     /// List your saved friends and groups.
@@ -182,7 +208,11 @@ mod tests {
     fn parses_friend_and_group_commands() {
         assert_eq!(
             parse(&["hermes", "add", "bob", "bob@example.com"]).command,
-            Command::Add { nickname: "bob".into(), address: "bob@example.com".into() }
+            Command::Add { nickname: "bob".into(), address: "bob@example.com".into(), no_hello: false }
+        );
+        assert_eq!(
+            parse(&["hermes", "add", "bob", "bob@example.com", "--no-hello"]).command,
+            Command::Add { nickname: "bob".into(), address: "bob@example.com".into(), no_hello: true }
         );
         assert_eq!(parse(&["hermes", "friends"]).command, Command::Friends);
         assert_eq!(
@@ -191,6 +221,29 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["hermes", "add", "bob"]).is_err());
         assert!(Cli::try_parse_from(["hermes", "group", "team"]).is_err());
+    }
+
+    #[test]
+    fn parses_invitation_commands() {
+        assert_eq!(parse(&["hermes", "invite"]).command, Command::Invite);
+        assert_eq!(parse(&["hermes", "requests"]).command, Command::Requests { limit: 50 });
+        assert_eq!(parse(&["hermes", "requests", "-n", "5"]).command, Command::Requests { limit: 5 });
+        assert_eq!(
+            parse(&["hermes", "accept", "joel@example.com"]).command,
+            Command::Accept { address: "joel@example.com".into(), name: None }
+        );
+        assert_eq!(
+            parse(&["hermes", "accept", "joel@example.com", "--name", "joel"]).command,
+            Command::Accept { address: "joel@example.com".into(), name: Some("joel".into()) }
+        );
+        assert_eq!(parse(&["hermes", "ignore", "x@example.com"]).command, Command::Ignore { address: "x@example.com".into() });
+        assert!(Cli::try_parse_from(["hermes", "accept"]).is_err());
+        assert!(Cli::try_parse_from(["hermes", "ignore"]).is_err());
+    }
+
+    #[test]
+    fn old_all_flag_still_parses() {
+        assert_eq!(parse(&["hermes", "w", "--all"]).command, Command::Watch { quiet: false, all: true });
     }
 
     #[test]

@@ -7,8 +7,9 @@
 //! go there; a line starting with `@recipients` still sends elsewhere once.
 //! Recipients are resolved later, with the same rules as `hermes send`.
 //! `/add`, `/group` and `/friends` do what `hermes add`, `hermes group` and
-//! `hermes friends` do, without leaving the window. A group name works as a
-//! recipient anywhere a nickname does.
+//! `hermes friends` do, without leaving the window, and `/accept` and
+//! `/ignore` answer chat requests as `hermes accept` and `hermes ignore` do.
+//! A group name works as a recipient anywhere a nickname does.
 
 /// What a typed line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,10 @@ pub enum Input {
     ListFriends,
     /// Create or replace a named group, as `hermes group` does.
     SetGroup { name: String, members: String },
+    /// Accept a chat request, as `hermes accept` does.
+    Accept { address: String, nickname: Option<String> },
+    /// Hide chat requests from an address, as `hermes ignore` does.
+    Ignore(String),
     /// Send `body` to the recipients in `to`.
     Send { to: String, body: String },
     /// The line could not be used; the text explains why.
@@ -85,6 +90,20 @@ fn parse_command(command: &str) -> Input {
                 "use /group <name> <nick1,nick2> with no spaces in the list, for example /group gang joel,bob".to_owned(),
             ),
         },
+        "accept" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [address] if address.contains('@') => Input::Accept { address: (*address).to_owned(), nickname: None },
+            [address, nickname] if address.contains('@') => {
+                Input::Accept { address: (*address).to_owned(), nickname: Some((*nickname).to_owned()) }
+            }
+            _ => Input::Problem(
+                "use /accept <address> [nickname], for example /accept joel@example.com or /accept joel@example.com jo"
+                    .to_owned(),
+            ),
+        },
+        "ignore" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [address] if address.contains('@') => Input::Ignore((*address).to_owned()),
+            _ => Input::Problem("use /ignore <address>, for example /ignore someone@example.com".to_owned()),
+        },
         _ => Input::Problem(format!("unknown command /{name}; type /help for the list")),
     }
 }
@@ -106,6 +125,8 @@ pub fn help_lines() -> Vec<&'static str> {
         "  /add <nickname> <address>  save a friend; they count for incoming messages and as a recipient right away",
         "  /group <name> <nick1,nick2>  create or replace a group; `<name> <message>` then sends one mail to all",
         "  /friends                 list your friends and groups",
+        "  /accept <address> [nickname]  accept a chat request; the sender is saved as a friend",
+        "  /ignore <address>        hide chat requests from that address",
         "  /help                    show this help",
         "  /quit                    stop watching (Ctrl+C also works)",
     ]
@@ -222,9 +243,34 @@ mod tests {
     }
 
     #[test]
+    fn accept_takes_an_address_and_an_optional_nickname() {
+        assert_eq!(
+            parse_line("/accept joel@example.com", None),
+            Input::Accept { address: "joel@example.com".into(), nickname: None }
+        );
+        assert_eq!(
+            parse_line("/ACCEPT  joel@example.com  Joel ", Some("gang")),
+            Input::Accept { address: "joel@example.com".into(), nickname: Some("Joel".into()) }
+        );
+        for wrong in ["/accept", "/accept joel", "/accept joel@example.com joel extra"] {
+            let Input::Problem(message) = parse_line(wrong, None) else { panic!("{wrong:?} should be a problem") };
+            assert!(message.contains("/accept <address>"), "unexpected message: {message}");
+        }
+    }
+
+    #[test]
+    fn ignore_takes_one_address() {
+        assert_eq!(parse_line("/ignore joel@example.com", None), Input::Ignore("joel@example.com".into()));
+        for wrong in ["/ignore", "/ignore joel", "/ignore a@example.com b@example.com"] {
+            let Input::Problem(message) = parse_line(wrong, None) else { panic!("{wrong:?} should be a problem") };
+            assert!(message.contains("/ignore <address>"), "unexpected message: {message}");
+        }
+    }
+
+    #[test]
     fn help_mentions_every_command() {
         let help = help_lines().join("\n");
-        for needle in ["/to", "/add", "/group", "/friends", "/help", "/quit", "@", "Ctrl+C"] {
+        for needle in ["/to", "/add", "/group", "/friends", "/accept", "/ignore", "/help", "/quit", "@", "Ctrl+C"] {
             assert!(help.contains(needle), "help should mention {needle}");
         }
     }

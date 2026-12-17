@@ -104,35 +104,28 @@ pub fn new_uids(found: impl IntoIterator<Item = u32>, after_uid: u32) -> Vec<u32
 
 /// Decides whether `hermes watch` shows a new message.
 ///
-/// - Mail from the user's own address is never shown: the window prints what
-///   the user sends as they send it.
-/// - Hermes mail is shown when it comes from a saved friend (every group
-///   member is a saved friend), or from anyone when `show_all` is set (`--all`).
-/// - Ordinary mail, such as a reply written in a mail app, is shown only when
-///   it comes from a saved friend, even with `show_all`, so the window never
-///   shows the rest of the mailbox.
+/// Only mail from accepted people, that is saved friends (every group member
+/// is one), is shown: Hermes mail of any kind and ordinary mail such as a
+/// reply written in a mail app. Mail from the user's own address is never
+/// shown, because the window prints what the user sends as they send it. An
+/// invitation from anyone else is a chat request instead; see
+/// [`crate::invite::is_request`].
 ///
 /// The check uses the From address, never the display name. Hermes does not
 /// authenticate the From address, so this filters out unwanted mail rather
 /// than proving who sent a message.
-pub fn should_show(message: &ChatMessage, settings: &Settings, show_all: bool, own_account: &str) -> bool {
-    if base_address(&message.from) == base_address(own_account) {
-        return false;
-    }
-    let from_friend = nickname_for(settings, &message.from).is_some();
-    if message.hermes { show_all || from_friend } else { from_friend }
+pub fn should_show(message: &ChatMessage, settings: &Settings, own_account: &str) -> bool {
+    base_address(&message.from) != base_address(own_account) && nickname_for(settings, &message.from).is_some()
 }
 
 /// Decides whether `hermes inbox` lists a message.
 ///
-/// Hermes mail is listed from anyone, including the user's own sent chat
-/// mail, which the inbox shows as sent lines. Ordinary mail is listed only
-/// when it comes from a saved friend; the user's own ordinary mail never is.
+/// Like the watch window, the inbox lists mail from saved friends only. It
+/// also lists the user's own Hermes mail, shown as sent lines, so the
+/// conversation reads in order; the user's own ordinary mail never appears.
 pub fn shown_in_inbox(message: &ChatMessage, settings: &Settings, own_account: &str) -> bool {
-    if message.hermes {
-        return true;
-    }
-    base_address(&message.from) != base_address(own_account) && nickname_for(settings, &message.from).is_some()
+    let own = base_address(&message.from) == base_address(own_account);
+    if own { message.hermes } else { nickname_for(settings, &message.from).is_some() }
 }
 
 /// Returns `line` followed by the terminal bell when `bell` is set.
@@ -143,6 +136,7 @@ pub fn notification(line: &str, bell: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::Kind;
 
     #[test]
     fn backoff_doubles_up_to_one_minute() {
@@ -225,6 +219,7 @@ mod tests {
             in_reply_to: None,
             date: None,
             hermes: true,
+            kind: Kind::Chat,
         }
     }
 
@@ -236,49 +231,56 @@ mod tests {
 
     #[test]
     fn friends_and_group_members_are_shown() {
-        assert!(should_show(&from("bob@example.com"), &circle(), false, ME));
-        assert!(should_show(&from("Carol+hermes@Example.com"), &circle(), false, ME), "group member, any case or plus tag");
+        assert!(should_show(&from("bob@example.com"), &circle(), ME));
+        assert!(should_show(&from("Carol+hermes@Example.com"), &circle(), ME), "group member, any case or plus tag");
     }
 
     #[test]
-    fn strangers_are_skipped_unless_all_is_set() {
-        assert!(!should_show(&from("mallory@example.com"), &circle(), false, ME));
-        assert!(should_show(&from("mallory@example.com"), &circle(), true, ME));
+    fn strangers_are_never_shown() {
+        assert!(!should_show(&from("mallory@example.com"), &circle(), ME));
+        let invite = ChatMessage { kind: Kind::Invite, ..from("mallory@example.com") };
+        assert!(!should_show(&invite, &circle(), ME), "a stranger's invitation is a request, not a message");
+    }
+
+    #[test]
+    fn invitations_and_acceptances_from_friends_are_shown() {
+        for kind in [Kind::Invite, Kind::Accept] {
+            assert!(should_show(&ChatMessage { kind, ..from("bob@example.com") }, &circle(), ME));
+        }
     }
 
     #[test]
     fn a_display_name_matching_a_friend_does_not_count() {
         let mut spoof = from("mallory@example.com");
         spoof.from_name = Some("bob".into());
-        assert!(!should_show(&spoof, &circle(), false, ME));
+        assert!(!should_show(&spoof, &circle(), ME));
     }
 
     #[test]
     fn nothing_is_shown_without_saved_friends() {
-        assert!(!should_show(&from("bob@example.com"), &Settings::default(), false, ME));
+        assert!(!should_show(&from("bob@example.com"), &Settings::default(), ME));
     }
 
     #[test]
     fn plain_replies_from_friends_are_shown() {
-        assert!(should_show(&plain("bob@example.com"), &circle(), false, ME));
-        assert!(should_show(&plain("bob@example.com"), &circle(), true, ME));
+        assert!(should_show(&plain("bob@example.com"), &circle(), ME));
     }
 
     #[test]
     fn plain_mail_from_strangers_is_never_shown() {
-        assert!(!should_show(&plain("newsletter@example.com"), &circle(), false, ME));
-        assert!(!should_show(&plain("newsletter@example.com"), &circle(), true, ME), "even with --all");
+        assert!(!should_show(&plain("newsletter@example.com"), &circle(), ME));
     }
 
     #[test]
     fn own_mail_is_not_shown_in_the_window() {
-        assert!(!should_show(&from("Alice+hermes@example.com"), &circle(), true, ME), "already printed when sent");
-        assert!(!should_show(&plain(ME), &circle(), true, ME));
+        assert!(!should_show(&from("Alice+hermes@example.com"), &circle(), ME), "already printed when sent");
+        assert!(!should_show(&plain(ME), &circle(), ME));
     }
 
     #[test]
-    fn inbox_lists_hermes_mail_and_plain_mail_from_friends() {
-        assert!(shown_in_inbox(&from("mallory@example.com"), &circle(), ME), "hermes mail from anyone");
+    fn inbox_lists_mail_from_friends_and_own_chat_mail() {
+        assert!(shown_in_inbox(&from("bob@example.com"), &circle(), ME));
+        assert!(!shown_in_inbox(&from("mallory@example.com"), &circle(), ME), "not accepted");
         assert!(shown_in_inbox(&from(ME), &circle(), ME), "own chat mail, shown as sent");
         assert!(shown_in_inbox(&plain("bob@example.com"), &circle(), ME), "plain reply from a friend");
         assert!(!shown_in_inbox(&plain("newsletter@example.com"), &circle(), ME));

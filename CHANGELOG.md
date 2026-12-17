@@ -6,6 +6,31 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Invitations and chat requests. `hermes invite` prints the `hermes add` line a
+  friend runs to add you. `hermes add` now also mails the new friend an
+  invitation (`--no-hello` skips it), which reaches them as a chat request.
+- `hermes requests` lists chat requests from people you have not accepted;
+  `hermes accept <address> [--name <nickname>]` saves the sender as a friend
+  and mails them an acceptance; `hermes ignore <address>` hides their
+  requests for good. Ignored addresses are kept in the settings file.
+- The chat window shows each new chat request once, with the bell, and adds
+  `/accept` and `/ignore`; `/add` sends an invitation like `hermes add`.
+  `hermes inbox` says when requests are waiting.
+- Invitations and acceptances carry an `X-Hermes-Kind` header and are shown
+  as events ("Bob added you on Hermes.", "Bob accepted your invitation.").
+  Their text is written for mail apps too, so someone without Hermes can read
+  how to accept.
+
+### Changed
+
+- Chat mail is shown only from accepted people (saved friends). `hermes
+  inbox` no longer lists Hermes mail from strangers, and `hermes watch --all`
+  no longer has an effect; it prints a note instead. Strangers can reach you
+  only through a chat request, which shows their name and address but no
+  text from the mail.
+
 ## [0.2.1] - 2026-12-17
 
 ### Fixed

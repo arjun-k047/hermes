@@ -4,10 +4,11 @@
 //! from the first byte, as documented in Google's IMAP/SMTP setup guide.
 //!
 //! User settings live in `hermes/config.toml` under the user's configuration
-//! folder: the default account, the user's own nickname, friends and groups.
+//! folder: the default account, the user's own nickname, friends, groups and
+//! the addresses whose chat requests are ignored.
 //! The app password is never written there; it lives in the OS keyring.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +62,10 @@ pub struct Settings {
     /// Group name to the friend nicknames it contains.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub groups: BTreeMap<String, Vec<String>>,
+    /// Addresses whose chat requests are hidden (`hermes ignore`), without
+    /// plus tags and in lower case.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ignored: BTreeSet<String>,
 }
 
 impl Settings {
@@ -183,6 +188,7 @@ mod tests {
         settings.friends.insert("bob".into(), "bob@example.com".into());
         settings.friends.insert("carol".into(), "carol@example.com".into());
         settings.groups.insert("team".into(), vec!["bob".into(), "carol".into()]);
+        settings.ignored.insert("mallory@example.com".into());
         settings
     }
 
@@ -204,7 +210,7 @@ mod tests {
         let settings = Settings::parse(old).unwrap();
         assert_eq!(settings.account.as_deref(), Some("alice@example.com"));
         assert_eq!(settings.name, None);
-        assert!(settings.friends.is_empty() && settings.groups.is_empty());
+        assert!(settings.friends.is_empty() && settings.groups.is_empty() && settings.ignored.is_empty());
     }
 
     #[test]

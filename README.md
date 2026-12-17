@@ -2,7 +2,7 @@
 
 Hermes is a terminal messenger that carries plain-text chat messages, one-to-one or to a small group, as ordinary email through each person's own mail account. There is no Hermes server: both people run Hermes, and their mail provider delivers the messages.
 
-**Status:** an early command-line prototype. It sends and lists chat messages, supports nicknames, friends and group messages, and has a live chat window that shows new messages as they arrive and sends what you type; see [Roadmap](#roadmap) for what is not built yet.
+**Status:** an early command-line prototype. It sends and lists chat messages, supports nicknames, friends, group messages and invitations, and has a live chat window that shows new messages as they arrive and sends what you type; see [Roadmap](#roadmap) for what is not built yet.
 
 > **Note:** messages are currently sent as ordinary, unencrypted email, so your mail provider can read them. End-to-end encryption is planned.
 
@@ -13,8 +13,9 @@ Hermes is a terminal messenger that carries plain-text chat messages, one-to-one
 - Chat mail is addressed to the recipient's `+hermes` plus address, so a mail filter can keep it out of the inbox and file it under a `Hermes` label.
 - Chat mail sets `Reply-To` to the sender's `+hermes` address, so a friend who answers with an ordinary reply in Gmail or another mail app replies to the address Hermes reads.
 - Hermes reads, read-only, the folder holding all mail (Gmail's "All Mail", found by its `\All` IMAP attribute), so it finds chat mail whether it was filed under the `Hermes` label or arrived in the inbox. Without such a folder it reads the `Hermes` label, then `INBOX`.
-- It shows mail that carries the Hermes header, plus ordinary mail from saved friends, such as a reply written in a mail app. For ordinary mail only the new text is shown: quoted lines (`>`) and everything from an "On … wrote:" or "-----Original Message-----" line onwards are dropped.
-- `hermes inbox` lists Hermes mail from anyone and ordinary mail from saved friends; your own chat mail is listed as sent lines, so the conversation reads in order.
+- It shows chat mail only from people you have accepted, that is, saved friends: their Hermes mail and their ordinary mail, such as a reply written in a mail app. An invitation from anyone else becomes a chat request, which you accept or ignore (see [Invitations and chat requests](#invitations-and-chat-requests)). For ordinary mail only the new text is shown: quoted lines (`>`) and everything from an "On … wrote:" or "-----Original Message-----" line onwards are dropped.
+- `hermes inbox` lists mail from saved friends, and your own chat mail as sent lines, so the conversation reads in order. It also says when chat requests are waiting.
+- Invitations and their acceptance are Hermes mails with an `X-Hermes-Kind: invite` or `X-Hermes-Kind: accept` header; ordinary chat messages carry no such header.
 - `hermes watch` keeps an IMAP connection open with IDLE, so new chat mail is shown as soon as the server reports it, and sends lines typed into the same window.
 
 ## Requirements
@@ -30,10 +31,19 @@ Hermes is a terminal messenger that carries plain-text chat messages, one-to-one
 # remember your address, and set the nickname others see (asked for, or --name)
 hermes setup you@example.com --name "Alice"
 
-# Save friends under short nicknames, and list them
+# Print the line a friend runs to add you (they get it by any route you like)
+hermes invite
+
+# Save friends under short nicknames, and list them. Each new friend is sent an
+# invitation, which shows up for them as a chat request (--no-hello skips it)
 hermes add bob bob@example.com
 hermes add carol carol@example.com
 hermes friends
+
+# See and answer chat requests from people you have not accepted yet
+hermes requests
+hermes accept joel@example.com
+hermes ignore stranger@example.com
 
 # Send a message; everything after the recipients is the message, no quotes needed
 hermes s bob hello there
@@ -65,8 +75,12 @@ hermes rm you@example.com
 | `hermes setup` | | `[ADDRESS] [--name NICKNAME]` | Saves the app password in the keyring and remembers the address and your nickname (asked for if `--name` is not given). |
 | `hermes send` | `s` | `RECIPIENTS MESSAGE...` | Sends one message; recipients are nicknames, group names or addresses, separated by commas. |
 | `hermes inbox` | `i` | `[-n COUNT]` | Lists the most recent chat messages (20 by default). |
-| `hermes watch` | `w` | `[--quiet / -q] [--all]` | Opens the chat window (see below). |
-| `hermes add` | | `NICKNAME ADDRESS` | Saves a friend, or changes an existing friend's address. |
+| `hermes watch` | `w` | `[--quiet / -q]` | Opens the chat window (see below). |
+| `hermes add` | | `NICKNAME ADDRESS [--no-hello]` | Saves a friend and sends them an invitation, or changes an existing friend's address. |
+| `hermes invite` | | | Prints the `hermes add` line a friend runs to add you. |
+| `hermes requests` | | `[-n COUNT]` | Lists chat requests from people you have not accepted (looks through the 50 most recent invitations by default). |
+| `hermes accept` | | `ADDRESS [--name NICKNAME]` | Saves the sender of a request as a friend and sends them an acceptance. |
+| `hermes ignore` | | `ADDRESS` | Hides every chat request from an address. |
 | `hermes friends` | | | Lists you, your friends and your groups. |
 | `hermes group` | | `NAME NICK1,NICK2` | Creates or replaces a named group of saved friends. |
 | `hermes remove` | `rm` | `NAME_OR_ADDRESS` | Removes a friend or group by name, or an address's saved app password. |
@@ -83,16 +97,18 @@ joel,bob dinner at 8?       one mail to several people
 gang movie tonight?         send to a named group
 /to gang                    later lines go to gang without naming it (/to alone clears)
 @bob see you there          send to someone else once while /to is set
-/add joel joel@example.com  save a friend, as `hermes add` does
+/add joel joel@example.com  save a friend and invite them, as `hermes add` does
 /group gang joel,bob        create or replace a group, as `hermes group` does
 /friends                    list your friends and groups
+/accept joel@example.com    accept a chat request (a nickname may follow)
+/ignore x@example.com       hide chat requests from that address
 /help                       list these commands
 /quit                       stop (Ctrl+C also works)
 ```
 
 Recipients follow the same rules as `hermes send`. Friends added with `/add` and groups created with `/group` are saved to the settings file and count immediately, without restarting the window: a new friend's messages are shown and they can be messaged, and a new group can be used as a recipient. A message to a group (`gang …`, `/to gang` or `@gang …`) is one mail with every member in `To` and the group name in the `X-Hermes-Group` header; incoming group messages show the group name. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
 
-- Only messages whose From address is a saved friend are shown (group members are always saved friends); other mail is skipped silently. `--all` shows Hermes mail from anyone. Ordinary mail, such as a reply written in a mail app, is shown only from saved friends, even with `--all`, so the rest of your mailbox never appears. Your own mail is not shown again; the window prints what you send as you send it. The From address is not authenticated, so this keeps unwanted mail out of view rather than proving who sent a message.
+- Only messages whose From address is a saved friend are shown (group members are always saved friends), including ordinary replies written in a mail app, so the rest of your mailbox never appears. An invitation from anyone else is shown once as a chat request, with the bell, to answer with `/accept` or `/ignore`; their other mail is skipped silently. The `--all` option of earlier versions no longer has an effect. Your own mail is not shown again; the window prints what you send as you send it. The From address is not authenticated, so this keeps unwanted mail out of view rather than proving who sent a message.
 - `--quiet` turns off the bell.
 - IDLE is renewed every nine minutes, before Gmail drops an idle connection. If the connection drops anyway, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login stops the command instead of retrying.
 - Typing happens on a prompt line (`> `) at the bottom. A message that arrives while you are typing is printed above it on its own line, and what you had typed is drawn again below, ready to finish. The up arrow brings back earlier lines. This works in cmd, PowerShell and Windows Terminal as well as Unix terminals.
@@ -105,11 +121,21 @@ Recipients follow the same rules as `hermes send`. Friends added with `/add` and
 - **Group messages** are one mail with every recipient in `To`, so replies stay in one conversation. A message sent to a named group carries an `X-Hermes-Group` header; inbox marks group messages with the group name, or lists the other recipients.
 - **`hermes remove`** removes a friend (also from every group; a group left empty is deleted) or a group by name. Given an address, it deletes that address's app password from the system keyring and, if it is the saved default account, clears the default. It reports what it removed, or that nothing was saved.
 
+### Invitations and chat requests
+
+Hermes shows chat only from people you have accepted. To start chatting:
+
+1. You run `hermes invite` and send your friend the line it prints, for example `hermes add alice alice+hermes@example.com`, over any app.
+2. Your friend runs that line: you are saved as their friend and Hermes mails you an invitation.
+3. You see a chat request from them in `hermes requests`, at the end of `hermes inbox`, or in the chat window. `hermes accept <address>` (or `/accept`) saves them as your friend and mails them an acceptance, so the chat is open on both sides. `hermes ignore <address>` (or `/ignore`) hides their requests for good.
+
+Adding someone with `hermes add` works the same way from your side: they get your invitation as a chat request. A request line shows only the sender's name and address, never text from the mail. An invitation is readable in an ordinary mail app too, and says how to accept, so a friend who has not installed Hermes yet still understands it. Requests are found by the `X-Hermes-Kind` header; the From address is not authenticated, so a request shows who the mail claims to be from.
+
 Names and message text from other people are shown with control characters removed, so mail cannot send escape sequences to your terminal.
 
 ### Settings file
 
-`hermes setup`, `hermes add` and `hermes group` store your default account, nickname, friends and groups in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). The app password is never stored there. To use another account for one command, pass `--account` before the recipients, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
+`hermes setup`, `hermes add`, `hermes group`, `hermes accept` and `hermes ignore` store your default account, nickname, friends, groups and ignored addresses in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). The app password is never stored there. To use another account for one command, pass `--account` before the recipients, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
 
 ## Security notes
 
@@ -132,14 +158,13 @@ On Windows the project builds with the `x86_64-pc-windows-gnu` target and a MinG
 
 Not built yet, roughly in order:
 
-1. Invitations, so mail from people you have not accepted is never shown.
-2. Local message history that survives a restart.
-3. A setup wizard that checks the login and writes a ready Gmail filter.
-4. A full-screen terminal chat view.
-5. Published Linux release builds (Windows builds are attached to the GitHub releases).
-6. OpenPGP end-to-end encryption, using keys exported from OpenKeychain.
-7. Hermes 2: an optional real-time relay for near-instant delivery, with email as the fallback.
-8. Later: Firebase as an optional backend, for more messages a day than Gmail's sending limit allows.
+1. Local message history that survives a restart.
+2. A setup wizard that checks the login and writes a ready Gmail filter.
+3. A full-screen terminal chat view.
+4. Published Linux release builds (Windows builds are attached to the GitHub releases).
+5. OpenPGP end-to-end encryption, using keys exported from OpenKeychain.
+6. Hermes 2: an optional real-time relay for near-instant delivery, with email as the fallback.
+7. Later: Firebase as an optional backend, for more messages a day than Gmail's sending limit allows.
 
 ## License
 

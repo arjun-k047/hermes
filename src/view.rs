@@ -6,7 +6,7 @@
 
 use crate::config::{Settings, base_address};
 use crate::contacts::nickname_for;
-use crate::message::ChatMessage;
+use crate::message::{ChatMessage, Kind};
 
 /// Removes control characters from `text`, keeping line breaks and tabs.
 pub fn clean(text: &str) -> String {
@@ -59,12 +59,24 @@ pub fn group_label(message: &ChatMessage, settings: &Settings, own_account: &str
 ///
 /// A message from the user's own address is shown as a sent line (see
 /// [`sent_line`]), so the inbox reads as a conversation in order.
+/// Invitations and acceptances are described in Hermes's own words rather
+/// than by their text, which is written for people reading them in a mail app.
 pub fn inbox_line(message: &ChatMessage, settings: &Settings, own_account: &str) -> String {
     let date = message.date.as_deref().unwrap_or("unknown date");
     if base_address(&message.from) == base_address(own_account) {
-        return sent_line(settings, &message.to, message.group.as_deref(), &message.body, date);
+        let body = match message.kind {
+            Kind::Chat => message.body.as_str(),
+            Kind::Invite => "(invitation)",
+            Kind::Accept => "(invitation accepted)",
+        };
+        return sent_line(settings, &message.to, message.group.as_deref(), body, date);
     }
     let sender = sender_label(message, settings);
+    match message.kind {
+        Kind::Chat => {}
+        Kind::Invite => return format!("[{date}] {sender} added you on Hermes."),
+        Kind::Accept => return format!("[{date}] {sender} accepted your invitation."),
+    }
     let body = clean(&message.body);
     match group_label(message, settings, own_account) {
         Some(group) => format!("[{date}] {sender} ({group}): {body}"),
@@ -147,6 +159,7 @@ mod tests {
             in_reply_to: None,
             date: Some("2026-12-17T10:00:00Z".into()),
             hermes: true,
+            kind: Kind::Chat,
         }
     }
 
@@ -158,6 +171,28 @@ mod tests {
         assert_eq!(
             inbox_line(&mine, &settings, "alice@example.com"),
             "[2026-12-17T10:00:00Z] Alice → bob: hello"
+        );
+    }
+
+    #[test]
+    fn invitations_and_acceptances_read_as_events() {
+        let mut invite = message("bob@example.com", Some("Bob"), &["alice+hermes@example.com"], None);
+        invite.kind = Kind::Invite;
+        invite.body = "text written for mail apps".into();
+        assert_eq!(inbox_line(&invite, &settings(), "alice@example.com"), "[2026-12-17T10:00:00Z] Bob added you on Hermes.");
+        invite.kind = Kind::Accept;
+        assert_eq!(
+            inbox_line(&invite, &settings(), "alice@example.com"),
+            "[2026-12-17T10:00:00Z] Bob accepted your invitation."
+        );
+
+        let mut sent = message("alice@example.com", None, &["bob+hermes@example.com"], None);
+        sent.kind = Kind::Invite;
+        assert_eq!(inbox_line(&sent, &settings(), "alice@example.com"), "[2026-12-17T10:00:00Z] you → bob: (invitation)");
+        sent.kind = Kind::Accept;
+        assert_eq!(
+            inbox_line(&sent, &settings(), "alice@example.com"),
+            "[2026-12-17T10:00:00Z] you → bob: (invitation accepted)"
         );
     }
 

@@ -13,6 +13,10 @@
 //! reads. Such replies carry no marker header; [`parse`] still accepts them,
 //! marks them with `hermes: false`, and keeps only their new text (see
 //! [`strip_quoted_reply`]). Callers decide which of them to show.
+//!
+//! Invitations and their acceptance are Hermes mails too, marked with the
+//! `X-Hermes-Kind` header (see [`Kind`]); an ordinary chat message has no
+//! such header, so mail from earlier versions reads as chat.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +37,41 @@ pub const HERMES_VERSION: &str = "1";
 pub const GROUP_HEADER: &str = "X-Hermes-Group";
 /// Constant subject; chat content never appears in the subject line.
 pub const SUBJECT: &str = "Hermes message";
+/// Header marking an invitation or an accepted invitation.
+pub const KIND_HEADER: &str = "X-Hermes-Kind";
+
+/// What a Hermes mail is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// An ordinary chat message. Sent without a kind header.
+    #[default]
+    Chat,
+    /// A request to chat, sent by `hermes add` (`X-Hermes-Kind: invite`).
+    Invite,
+    /// The reply to an invitation, sent by `hermes accept` (`X-Hermes-Kind: accept`).
+    Accept,
+}
+
+impl Kind {
+    /// The kind header's value, or `None` for chat, which is sent without one.
+    pub fn header_value(self) -> Option<&'static str> {
+        match self {
+            Kind::Chat => None,
+            Kind::Invite => Some("invite"),
+            Kind::Accept => Some("accept"),
+        }
+    }
+
+    /// Reads a kind header's value. Values this version does not know are
+    /// read as chat, so a newer sender's message is still shown.
+    pub fn from_header(value: &str) -> Kind {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "invite" => Kind::Invite,
+            "accept" => Kind::Accept,
+            _ => Kind::Chat,
+        }
+    }
+}
 
 /// A chat message ready to be serialised and sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +90,7 @@ pub struct OutgoingMessage {
     pub in_reply_to: Option<String>,
     /// Unix timestamp in seconds.
     pub date: i64,
+    pub kind: Kind,
 }
 
 /// A chat message read back from the mail server.
@@ -74,6 +114,8 @@ pub struct ChatMessage {
     /// `true` for mail sent by Hermes (it carries the marker header); `false`
     /// for an ordinary mail, such as a reply written in a mail app.
     pub hermes: bool,
+    /// Always [`Kind::Chat`] for ordinary mail.
+    pub kind: Kind,
 }
 
 /// Returns the new text of a reply written in a mail app, without the quoted
@@ -148,6 +190,9 @@ pub fn build(message: &OutgoingMessage) -> Result<Vec<u8>> {
     if let Some(group) = &message.group {
         builder = builder.header(GROUP_HEADER, Raw::new(group.as_str()));
     }
+    if let Some(kind) = message.kind.header_value() {
+        builder = builder.header(KIND_HEADER, Raw::new(kind));
+    }
     if let Some(parent) = &message.in_reply_to {
         builder = builder.in_reply_to(parent.as_str());
     }
@@ -192,6 +237,10 @@ pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
         .map(|text| text.replace("\r\n", "\n").trim_end_matches('\n').to_owned())
         .unwrap_or_default();
     let body = if hermes { text } else { strip_quoted_reply(&text) };
+    let kind = match mail.headers().get(KIND_HEADER) {
+        Some(header) if hermes => Kind::from_header(std::str::from_utf8(header.raw_value()).ok()?),
+        _ => Kind::Chat,
+    };
 
     Some(ChatMessage {
         from,
@@ -203,6 +252,7 @@ pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
         in_reply_to: mail.in_reply_to().and_then(|ids| ids.first().map(str::to_owned)),
         date: mail.date().map(|date| date.to_rfc3339()),
         hermes,
+        kind,
     })
 }
 
@@ -220,7 +270,44 @@ mod tests {
             message_id: "test-1@hermes.example.com".into(),
             in_reply_to: Some("earlier-0@hermes.example.com".into()),
             date: 1_797_500_000,
+            kind: Kind::Chat,
         }
+    }
+
+    #[test]
+    fn invitations_and_acceptances_round_trip() {
+        for kind in [Kind::Invite, Kind::Accept] {
+            let mut message = sample();
+            message.kind = kind;
+            let parsed = parse(&build(&message).unwrap()).unwrap();
+            assert!(parsed.hermes);
+            assert_eq!(parsed.kind, kind);
+        }
+        let raw = String::from_utf8(build(&OutgoingMessage { kind: Kind::Invite, ..sample() }).unwrap()).unwrap();
+        assert!(raw.contains("X-Hermes-Kind: invite\r\n"), "kind header missing:\n{raw}");
+    }
+
+    #[test]
+    fn chat_messages_carry_no_kind_header() {
+        let raw = String::from_utf8(build(&sample()).unwrap()).unwrap();
+        assert!(!raw.contains("X-Hermes-Kind"), "chat needs no kind header:\n{raw}");
+        assert_eq!(parse(raw.as_bytes()).unwrap().kind, Kind::Chat);
+    }
+
+    #[test]
+    fn kind_header_values() {
+        assert_eq!(Kind::Chat.header_value(), None);
+        assert_eq!(Kind::Invite.header_value(), Some("invite"));
+        assert_eq!(Kind::Accept.header_value(), Some("accept"));
+        assert_eq!(Kind::from_header(" Invite "), Kind::Invite);
+        assert_eq!(Kind::from_header("accept"), Kind::Accept);
+        assert_eq!(Kind::from_header("reaction"), Kind::Chat, "unknown kinds read as chat");
+    }
+
+    #[test]
+    fn kind_header_on_ordinary_mail_is_ignored() {
+        let raw = b"From: a@example.com\r\nTo: b@example.com\r\nX-Hermes-Kind: invite\r\nSubject: Hi\r\n\r\nHi\r\n";
+        assert_eq!(parse(raw).unwrap().kind, Kind::Chat, "only Hermes mail can be an invitation");
     }
 
     #[test]

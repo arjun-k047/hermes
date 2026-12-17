@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use crate::config::{self, Settings};
 
 /// Longest accepted friend or group name.
-const MAX_NICKNAME_LEN: usize = 32;
+pub const MAX_NICKNAME_LEN: usize = 32;
 /// Longest accepted display name for the user's own nickname.
 const MAX_DISPLAY_NAME_LEN: usize = 40;
 
