@@ -674,6 +674,8 @@ async fn watch(
     // Requests shown in this window, so each is shown once and /accept can
     // use the name it carried.
     let requests: RefCell<Vec<invite::Request>> = RefCell::new(Vec::new());
+    // Names shown on friends' messages, so a reply can use the name on screen.
+    let shown_names: RefCell<contacts::ShownNames> = RefCell::new(contacts::ShownNames::default());
 
     let style = Style::detect();
     let interactive = std::io::stdin().is_terminal();
@@ -698,6 +700,9 @@ async fn watch(
         watch::WatchEvent::Message(message) => {
             let settings = settings.borrow();
             if watch::should_show(message, &settings, account) {
+                if let Some(name) = &message.from_name {
+                    shown_names.borrow_mut().record(&view::clean(name), &message.from);
+                }
                 let line = view::inbox_line_styled(message, &settings, account, style);
                 console.line(&watch::notification(&line, bell));
             } else if let Some(request) =
@@ -731,6 +736,7 @@ async fn watch(
         account,
         settings: &settings,
         requests: &requests,
+        shown_names: &shown_names,
         path,
         console: &console,
         style,
@@ -751,6 +757,8 @@ struct Window<'a> {
     settings: &'a RefCell<Settings>,
     /// Chat requests shown in this window.
     requests: &'a RefCell<Vec<invite::Request>>,
+    /// Names shown on friends' messages in this window.
+    shown_names: &'a RefCell<contacts::ShownNames>,
     path: Option<&'a Path>,
     console: &'a console::Console,
     style: Style,
@@ -761,7 +769,7 @@ struct Window<'a> {
 /// Problems with a single line, such as an unknown nickname, an invalid
 /// friend or a failed send, are printed and do not stop the window.
 async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
-    let Window { carrier, account, settings, requests, path, console, style } = *window;
+    let Window { carrier, account, settings, requests, shown_names, path, console, style } = *window;
     let mut target: Option<String> = None;
     while let Some(line) = lines.recv().await {
         match chat::parse_line(&line, target.as_deref()) {
@@ -772,7 +780,11 @@ async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::Unbounde
                 target = None;
                 console.line("No default recipient; start each line with a nickname, group or address.");
             }
-            chat::Input::SetTarget(spec) => match contacts::resolve_recipients(&settings.borrow(), &spec) {
+            chat::Input::SetTarget(spec) => match contacts::resolve_recipients_with(
+                &settings.borrow(),
+                &spec,
+                &shown_names.borrow(),
+            ) {
                 Ok(_) => {
                     console.line(&format!(
                         "Lines now go to {spec}; /to alone clears it, @<nickname> sends elsewhere once."
@@ -842,7 +854,7 @@ async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::Unbounde
                 // without holding it, so the watcher can read the settings meanwhile.
                 let prepared = {
                     let settings = settings.borrow();
-                    contacts::resolve_recipients(&settings, &to)
+                    contacts::resolve_recipients_with(&settings, &to, &shown_names.borrow())
                         .map(|recipients| (outgoing_message(account, &settings, &recipients, &body), recipients))
                 };
                 let (outgoing, recipients) = match prepared {

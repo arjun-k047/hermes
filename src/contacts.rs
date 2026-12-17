@@ -5,6 +5,8 @@
 //! namespace, so a name always refers to exactly one friend or one group.
 //! Names are matched without regard to case and stored in lower case.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Result, bail};
 
 use crate::config::{self, Settings};
@@ -114,6 +116,44 @@ pub fn remove_group(settings: &mut Settings, name: &str) -> bool {
 /// Every address is converted to its `+hermes` form, and the same mailbox
 /// listed twice (with or without a plus tag, in any case) is kept once.
 pub fn resolve_recipients(settings: &Settings, spec: &str) -> Result<Recipients> {
+    resolve_recipients_with(settings, spec, &ShownNames::default())
+}
+
+/// The nicknames friends' own messages carry, as the chat window shows them,
+/// so a reply can name a friend the way the window does.
+///
+/// A friend saved as `bob` may sign their messages "Bobby"; once such a
+/// message has been shown, `Bobby hi` reaches them too. Names are matched
+/// without regard to case. Only names that can be typed as one word are kept.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ShownNames {
+    /// Lower-case name to the addresses (without plus tags) that used it.
+    names: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ShownNames {
+    /// Records that a message from `address` was shown under `name`.
+    pub fn record(&mut self, name: &str, address: &str) {
+        let name = name.trim();
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == ',' || c == '@') {
+            return;
+        }
+        self.names.entry(name.to_lowercase()).or_default().insert(config::base_address(address));
+    }
+
+    /// The addresses that used `name`, if any.
+    fn addresses(&self, name: &str) -> Option<&BTreeSet<String>> {
+        self.names.get(&name.trim().to_lowercase())
+    }
+}
+
+/// Like [`resolve_recipients`], but a name the chat window has shown on a
+/// friend's messages also counts (see [`ShownNames`]).
+///
+/// When a shown name could mean two people, because two friends use it or it
+/// is also a saved nickname or group for someone else, the error says so
+/// rather than guessing.
+pub fn resolve_recipients_with(settings: &Settings, spec: &str, shown: &ShownNames) -> Result<Recipients> {
     let tokens: Vec<&str> = spec.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
     if tokens.is_empty() {
         bail!("no recipients given");
@@ -134,6 +174,36 @@ pub fn resolve_recipients(settings: &Settings, spec: &str) -> Result<Recipients>
         if token.contains('@') {
             add(token)?;
             continue;
+        }
+        let saved = validate_nickname(token).ok();
+        let saved_friend = saved.as_ref().and_then(|name| settings.friends.get(name));
+        let saved_group = saved.as_ref().filter(|name| settings.groups.contains_key(*name));
+        if let Some(users) = shown.addresses(token) {
+            let others: Vec<&str> = users
+                .iter()
+                .map(String::as_str)
+                .filter(|address| saved_friend.is_none_or(|friend| config::base_address(friend) != *address))
+                .collect();
+            if users.len() > 1 {
+                bail!(
+                    "{token} is the name of more than one friend ({}); use their saved nicknames",
+                    users.iter().cloned().collect::<Vec<_>>().join(", ")
+                );
+            }
+            if let (Some(friend), Some(other)) = (saved_friend, others.first()) {
+                bail!(
+                    "{token} is your nickname for {friend}, but {other} also signs messages as {token}; use the \
+                     address of the one you mean"
+                );
+            }
+            if let (Some(_), Some(other)) = (saved_group, others.first()) {
+                bail!("{token} is a group, but {other} also signs messages as {token}; use their address or nickname");
+            }
+            if saved_friend.is_none() && saved_group.is_none() {
+                let address = users.iter().next().expect("a recorded name has an address");
+                add(address)?;
+                continue;
+            }
         }
         let name = validate_nickname(token)?;
         if let Some(address) = settings.friends.get(&name) {
@@ -178,6 +248,65 @@ pub fn nickname_for<'s>(settings: &'s Settings, address: &str) -> Option<&'s str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shown(pairs: &[(&str, &str)]) -> ShownNames {
+        let mut names = ShownNames::default();
+        for (name, address) in pairs {
+            names.record(name, address);
+        }
+        names
+    }
+
+    #[test]
+    fn a_shown_name_reaches_the_friend_who_used_it() {
+        let mut settings = Settings::default();
+        add_friend(&mut settings, "aju1", "knight@example.com").unwrap();
+        let names = shown(&[("Mr.knight", "Knight+hermes@Example.com")]);
+        for spec in ["Mr.knight", "mr.KNIGHT", "mr.knight,aju1"] {
+            assert_eq!(
+                resolve_recipients_with(&settings, spec, &names).unwrap().addresses,
+                vec!["knight+hermes@example.com".to_owned()],
+                "{spec}"
+            );
+        }
+        assert!(resolve_recipients(&settings, "Mr.knight").is_err(), "only the chat window knows shown names");
+    }
+
+    #[test]
+    fn unusual_shown_names_still_work() {
+        let settings = Settings::default();
+        let names = shown(&[("ആലീസ്", "alice@example.com"), ("Two Words", "bob@example.com")]);
+        assert_eq!(
+            resolve_recipients_with(&settings, "ആലീസ്", &names).unwrap().addresses,
+            vec!["alice+hermes@example.com".to_owned()]
+        );
+        assert!(resolve_recipients_with(&settings, "Two", &names).is_err(), "names with spaces are not kept");
+    }
+
+    #[test]
+    fn a_name_used_by_two_friends_is_not_guessed() {
+        let settings = Settings::default();
+        let names = shown(&[("Sam", "sam.a@example.com"), ("sam", "sam.b@example.com")]);
+        let error = resolve_recipients_with(&settings, "sam", &names).unwrap_err().to_string();
+        assert!(error.contains("more than one friend") && error.contains("sam.a@example.com"), "{error}");
+    }
+
+    #[test]
+    fn a_shown_name_that_is_also_a_saved_nickname() {
+        let mut settings = Settings::default();
+        add_friend(&mut settings, "bob", "bob@example.com").unwrap();
+        settings.groups.insert("team".into(), vec!["bob".into()]);
+        let same_person = shown(&[("Bob", "bob@example.com")]);
+        assert_eq!(
+            resolve_recipients_with(&settings, "bob", &same_person).unwrap().addresses,
+            vec!["bob+hermes@example.com".to_owned()]
+        );
+        let someone_else = shown(&[("Bob", "robert@example.com"), ("Team", "teamster@example.com")]);
+        let error = resolve_recipients_with(&settings, "bob", &someone_else).unwrap_err().to_string();
+        assert!(error.contains("robert@example.com") && error.contains("bob@example.com"), "{error}");
+        let error = resolve_recipients_with(&settings, "team", &someone_else).unwrap_err().to_string();
+        assert!(error.contains("is a group"), "{error}");
+    }
 
     fn settings_with_friends() -> Settings {
         let mut settings = Settings::default();

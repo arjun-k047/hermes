@@ -28,6 +28,9 @@ All notable changes to Hermes are listed here. The format follows
   own nickname (`[names]` in the settings file). Setting up another account
   no longer makes it the default; `hermes setup --default` does. Adding your
   own address as a friend is refused.
+- In the chat window, a friend can be answered by the name shown on their
+  messages, not only by the nickname you saved them under. A name that could
+  mean two people is refused with an explanation.
 - A `[firebase]` section in the settings file; builds can carry the
   project's Web API key and database URL (`HERMES_FIREBASE_API_KEY`,
   `HERMES_FIREBASE_DATABASE_URL` at build time).
