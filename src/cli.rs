@@ -47,7 +47,8 @@ pub enum Command {
         #[arg(long, short = 'n', default_value_t = 20)]
         limit: usize,
     },
-    /// Stay open and print new chat messages from your friends as they arrive. Ctrl+C stops.
+    /// Chat window: print new messages from your friends as they arrive and
+    /// send lines you type (`<nickname> <message>`; /help inside). /quit or Ctrl+C stops.
     #[command(visible_alias = "w")]
     Watch {
         /// Do not ring the terminal bell for new messages.

@@ -7,12 +7,14 @@
 //! - `hermes send <recipients> <message...>` (alias `s`) sends one chat
 //!   message over SMTP to friends, groups or addresses,
 //! - `hermes inbox` (alias `i`) lists recent chat messages over IMAP,
-//! - `hermes watch` (alias `w`) stays open and prints new messages from
-//!   friends as they arrive, using IMAP IDLE,
+//! - `hermes watch` (alias `w`) stays open as a chat window: it prints new
+//!   messages from friends as they arrive, using IMAP IDLE, and sends lines
+//!   typed into the same window,
 //! - `hermes add`, `hermes friends` and `hermes group` manage friends and groups,
 //! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
 //!   or an address's saved app password and default-account setting.
 
+mod chat;
 mod cli;
 mod config;
 mod contacts;
@@ -22,7 +24,7 @@ mod transport;
 mod view;
 mod watch;
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -213,11 +215,9 @@ fn setup(account: &str, name: Option<&str>, settings: &mut Settings, path: Optio
     Ok(())
 }
 
-/// Sends `body` from `account` to the recipients named in `to`.
-async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Result<()> {
-    let recipients = contacts::resolve_recipients(settings, to)?;
-    let password = secrets::load(&secrets::entry_for(account)?, account)?;
-    let outgoing = OutgoingMessage {
+/// Builds the outgoing mail for `body` from `account` to `recipients`.
+fn outgoing_message(account: &str, settings: &Settings, recipients: &contacts::Recipients, body: &str) -> OutgoingMessage {
+    OutgoingMessage {
         from: account.to_owned(),
         from_name: settings.name.clone(),
         to: recipients.addresses.clone(),
@@ -226,7 +226,14 @@ async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Resul
         message_id: message::new_message_id(account),
         in_reply_to: None,
         date: unix_now(),
-    };
+    }
+}
+
+/// Sends `body` from `account` to the recipients named in `to`.
+async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Result<()> {
+    let recipients = contacts::resolve_recipients(settings, to)?;
+    let password = secrets::load(&secrets::entry_for(account)?, account)?;
+    let outgoing = outgoing_message(account, settings, &recipients, body);
     GmailTransport::new(account, password).send(&outgoing).await?;
     match &recipients.group {
         Some(group) => println!("Sent to group {group} ({}).", recipients.addresses.join(", ")),
@@ -248,14 +255,35 @@ async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     Ok(())
 }
 
-/// Prints new chat messages as they arrive until Ctrl+C is pressed.
+/// Prints new chat messages as they arrive and sends lines typed in the same
+/// window, until `/quit` or Ctrl+C.
 ///
 /// Only messages from saved friends are shown unless `show_all` is set;
-/// `bell` rings the terminal bell after each message shown.
+/// `bell` rings the terminal bell after each message shown. When standard
+/// input is not a terminal, typed input is not read and the window only
+/// watches.
 async fn watch(account: &str, settings: &Settings, bell: bool, show_all: bool) -> Result<()> {
     let password = secrets::load(&secrets::entry_for(account)?, account)?;
+    let transport = GmailTransport::new(account, password);
     if !show_all && settings.friends.is_empty() {
         println!("No friends saved yet, so no messages will be shown; add one with `hermes add`, or use --all.");
+    }
+
+    // Reading the console blocks, so it runs on its own thread and hands each
+    // line to the async side. When `main` returns, the process ends and this
+    // thread with it, even while it is still waiting for input.
+    let interactive = std::io::stdin().is_terminal();
+    let (lines_tx, mut lines_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if interactive {
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if lines_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        println!("Type `<nickname> <message>` to send; /help lists the commands.");
     }
     let mut connected_before = false;
     let mut on_event = |event: watch::WatchEvent<'_>| match event {
@@ -264,7 +292,8 @@ async fn watch(account: &str, settings: &Settings, bell: bool, show_all: bool) -
                 println!("Reconnected.");
             } else {
                 let who = if show_all { "anyone" } else { "your friends" };
-                println!("Watching {folder} for new messages from {who}. Press Ctrl+C to stop.");
+                let stop = if interactive { "/quit or Ctrl+C" } else { "Ctrl+C" };
+                println!("Watching {folder} for new messages from {who}. {stop} stops.");
                 connected_before = true;
             }
         }
@@ -277,9 +306,68 @@ async fn watch(account: &str, settings: &Settings, bell: bool, show_all: bool) -
             eprintln!("Connection lost: {}. Reconnecting in {} s.", view::clean(&error), retry_in.as_secs());
         }
     };
-    GmailTransport::new(account, password).watch(&mut on_event).await?;
+
+    // Both run on this thread: while a message is being sent, incoming mail
+    // keeps being watched, and the other way round. Whichever finishes first
+    // (Ctrl+C or a fatal error in the watcher, /quit or end of input in the
+    // chat) ends the command.
+    tokio::select! {
+        watched = transport.watch(&mut on_event) => watched?,
+        chatted = chat_input(&transport, account, settings, &mut lines_rx), if interactive => chatted,
+    }
     println!("Stopped watching.");
     Ok(())
+}
+
+/// Handles lines typed into the watch window until `/quit` or end of input.
+///
+/// Problems with a single line, such as an unknown nickname or a failed send,
+/// are printed and do not stop the window.
+async fn chat_input(
+    transport: &GmailTransport,
+    account: &str,
+    settings: &Settings,
+    lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let mut target: Option<String> = None;
+    while let Some(line) = lines.recv().await {
+        match chat::parse_line(&line, target.as_deref()) {
+            chat::Input::Nothing => {}
+            chat::Input::Help => chat::help_lines().iter().for_each(|line| println!("{line}")),
+            chat::Input::Quit => return,
+            chat::Input::ClearTarget => {
+                target = None;
+                println!("No default recipient; start each line with a nickname, group or address.");
+            }
+            chat::Input::SetTarget(spec) => match contacts::resolve_recipients(settings, &spec) {
+                Ok(_) => {
+                    println!("Lines now go to {spec}; /to alone clears it, @<nickname> sends elsewhere once.");
+                    target = Some(spec);
+                }
+                Err(error) => eprintln!("error: {error:#}"),
+            },
+            chat::Input::Send { to, body } => {
+                let sent = async {
+                    let recipients = contacts::resolve_recipients(settings, &to)?;
+                    let outgoing = outgoing_message(account, settings, &recipients, &body);
+                    transport.send(&outgoing).await?;
+                    let date = mail_parser::DateTime::from_timestamp(outgoing.date).to_rfc3339();
+                    Ok::<_, anyhow::Error>(view::sent_line(
+                        settings,
+                        &recipients.addresses,
+                        recipients.group.as_deref(),
+                        &body,
+                        &date,
+                    ))
+                };
+                match sent.await {
+                    Ok(line) => println!("{line}"),
+                    Err(error) => eprintln!("error: {error:#}"),
+                }
+            }
+            chat::Input::Problem(message) => eprintln!("{message}"),
+        }
+    }
 }
 
 /// Returns the current time as a Unix timestamp in seconds, or 0 if the clock is before 1970.

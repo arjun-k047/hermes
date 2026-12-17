@@ -42,7 +42,8 @@ hermes s team stand-up in 5 minutes
 # Show the 20 most recent chat messages (-n to change the count)
 hermes i
 
-# Stay open and print new messages from friends as they arrive (Ctrl+C stops)
+# Chat window: new messages from friends appear as they arrive, and lines you
+# type are sent (/help inside, /quit or Ctrl+C to stop)
 hermes w
 
 # Remove a friend or group, or an address's saved app password
@@ -52,14 +53,27 @@ hermes rm you@example.com
 
 `s`, `i`, `w` and `rm` are short for `send`, `inbox`, `watch` and `remove`. Addresses are sent to their `+hermes` form.
 
-### Live inbox
+### Chat window
 
-`hermes watch` keeps one IMAP connection open with IDLE, so the server reports new mail as soon as it arrives, and prints each new chat message in the same format as `hermes inbox`, followed by the terminal bell.
+`hermes watch` keeps one IMAP connection open with IDLE, so the server reports new mail as soon as it arrives, and prints each new chat message in the same format as `hermes inbox`, followed by the terminal bell. At the same time it reads lines typed into the window and sends them:
+
+```text
+joel hello there            send to a friend
+joel,bob dinner at 8?       one mail to several people
+gang movie tonight?         send to a named group
+/to gang                    later lines go to gang without naming it (/to alone clears)
+@bob see you there          send to someone else once while /to is set
+/help                       list these commands
+/quit                       stop (Ctrl+C also works)
+```
+
+Recipients follow the same rules as `hermes send`. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
 
 - Only messages whose From address is a saved friend are shown (group members are always saved friends); other mail is skipped silently. `--all` shows messages from anyone. The From address is not authenticated, so this keeps unwanted chat mail out of view rather than proving who sent a message.
 - `--quiet` turns off the bell.
 - IDLE is renewed every ten minutes. If the connection drops, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login stops the command instead of retrying.
-- Ctrl+C stops it. Watching is read-only and never marks mail as read.
+- Input is read line by line from the console, so a message that arrives while you are typing is printed in the middle of your line; what you typed is kept and is sent when you press Enter.
+- When standard input is not a terminal, the window only watches. Watching never marks mail as read.
 
 ### Nicknames, friends and groups
 

@@ -66,6 +66,32 @@ pub fn inbox_line(message: &ChatMessage, settings: &Settings, own_account: &str)
     }
 }
 
+/// Formats a message the user just sent, in the same layout as inbox lines:
+/// date, the user's nickname (or "you"), the recipients, then the text.
+///
+/// Recipients are shown as the group name for a named group, otherwise by
+/// friend nickname or plain address.
+pub fn sent_line(
+    settings: &Settings,
+    recipients: &[String],
+    group: Option<&str>,
+    body: &str,
+    date: &str,
+) -> String {
+    let sender = settings.name.as_deref().map_or_else(|| "you".to_owned(), clean);
+    let target = match group {
+        Some(group) => format!("group {group}"),
+        None => recipients
+            .iter()
+            .map(|address| {
+                nickname_for(settings, address).map_or_else(|| clean(&base_address(address)), str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    format!("[{date}] {sender} → {target}: {}", clean(body))
+}
+
 /// Lists the user's own nickname, friends and groups for `hermes friends`.
 pub fn friends_listing(settings: &Settings) -> Vec<String> {
     let mut lines = Vec::new();
@@ -167,6 +193,27 @@ mod tests {
             group_label(&mail, &settings(), "alice@example.com").as_deref(),
             Some("group with you, carol, dave@example.com")
         );
+    }
+
+    #[test]
+    fn sent_line_names_friend_recipients() {
+        let mut settings = settings();
+        settings.name = Some("Aju".into());
+        let to = vec!["bob+hermes@example.com".to_owned()];
+        assert_eq!(sent_line(&settings, &to, None, "hello there", "T"), "[T] Aju → bob: hello there");
+    }
+
+    #[test]
+    fn sent_line_lists_several_recipients_or_the_group() {
+        let to = vec!["bob+hermes@example.com".to_owned(), "dave+hermes@example.com".to_owned()];
+        assert_eq!(sent_line(&settings(), &to, None, "hi", "T"), "[T] you → bob, dave@example.com: hi");
+        assert_eq!(sent_line(&settings(), &to, Some("gang"), "hi", "T"), "[T] you → group gang: hi");
+    }
+
+    #[test]
+    fn sent_line_text_is_cleaned() {
+        let to = vec!["bob+hermes@example.com".to_owned()];
+        assert_eq!(sent_line(&settings(), &to, None, "a\u{1b}[2Jb", "T"), "[T] you → bob: a[2Jb");
     }
 
     #[test]
