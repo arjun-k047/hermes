@@ -6,6 +6,47 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- A stranger could silence a chat window for good with one invitation whose
+  message ID sorts after all others. The window now tells new messages by
+  their ID being new, not by its order. This also shows messages from friends
+  whose clock is slow, which were skipped before.
+- Connection errors no longer show the request address, which contains the
+  sign-in token or the API key.
+- A name or message can no longer imitate another line of the window: names
+  stay on one line, later lines of a message are indented, and invisible and
+  direction-changing characters are removed. A friend signing with someone
+  else's name is shown with who they are, as in `Carol (bob)`.
+- `/r` ignores recipients that are not addresses. A sender could put a
+  nickname or a group there and have the answer go to them.
+- Chat requests whose address contains shell characters are shown without a
+  command to copy, and ones from unusable addresses are dropped.
+- `hermes remove` also withdraws a friend's permission to write to your
+  Firebase inbox.
+- Addresses are compared without regard to case for ASCII letters only, so a
+  look-alike letter cannot pass for a friend's address. Mail naming several
+  senders is skipped. Addresses with control or invisible characters are
+  refused.
+- A `database_url` containing `\` can no longer send the sign-in to another
+  host.
+
+### Fixed
+
+- `hermes delete-account` failed if any stored message had an ID with
+  characters such as `?`; database paths are now encoded.
+- A request refused because the sign-in token had expired, for example after
+  sleep, is repeated once with a new token.
+- `/r` to a group message answers the writer even when your group of that name
+  does not include them.
+- A message over 4000 characters is refused with the reason instead of
+  "Permission denied", and an empty message is refused.
+- `config.toml` is replaced in one step, so an interrupted write cannot damage
+  it, and unusable names or addresses in it are reported.
+- `hermes inbox -n 0` no longer fails; a reply from a gateway is reported by
+  its status; impossible message times are shown as unknown; when Gmail fails
+  after Firebase delivered, the error says who has the message.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

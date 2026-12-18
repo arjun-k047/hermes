@@ -1,13 +1,14 @@
 # Firebase backend design
 
-Status, December 2026: built, not yet released. Requests, replies and the
+Status, December 2026: released in 0.5.0. Requests, replies and the
 event stream are read and written in `src/firebase.rs`, sent over HTTPS by
 `src/cloud.rs`, and routed between Firebase and Gmail by `src/carrier.rs`.
 The security rules are in `firebase/database.rules.json`. Checked against the
 live project: sign-in errors and a locked database for anonymous reads. The
 rules as published passed the Rules Playground cases listed under Security
-rules, including an address with several dots. Sign-up, verification and a
-chat between two accounts are still to be run.
+rules, including an address with several dots. The client's handling of
+errors, expired tokens and hostile data is tested against a local HTTPS
+server (`src/testing.rs`).
 
 ## Why
 
@@ -25,8 +26,8 @@ lets a user sign in with an email address and a password chosen for Hermes.
 | Message layout | One copy per recipient, in `/inbox/<uid>`, plus one in the sender's `/sent/<uid>` | Each inbox is readable only by its owner, so only the people a message was sent to can read it. One stream per running client. |
 | Gmail | Kept as an optional fallback | Used for people who are not on Hermes's Firebase yet, and for invitations to people who do not use Hermes. A Firebase-only user needs no app password. |
 
-Messages are still readable by Google, as with Gmail, until OpenPGP mode
-encrypts them on the sender's machine.
+Messages are still readable by Google, as with Gmail, until end-to-end
+encryption (planned for 0.7) encrypts them on the sender's machine.
 
 ## Data
 
@@ -62,6 +63,21 @@ multi-path update.
   known kind, a server time no later than now, and a body of at most 4000
   characters.
 
+Known gaps in the rules, to be closed with 0.5.1 and 0.6 (see the README
+roadmap). Until then the client defends itself where it can:
+
+- The sender chooses `$messageId` freely. An ID that sorts after every real
+  one used to hide all later messages from the chat window; the client no
+  longer relies on the order of IDs. Planned rule:
+  `$messageId.matches(/^-[0-9A-Za-z_-]{19}$/)`.
+- `sentAt` may be any past time, so a modified client can backdate a message.
+  Planned rule: `newData.val() == now`, which the server timestamp meets.
+- `to` has no limit on its length. Planned rule: only indexes 0 to 49.
+- Invitations are not limited in number, so a stranger can fill an inbox.
+  Planned: one place per sender for a waiting invitation.
+- Any verified user can ask whether an address uses Hermes, which is also how
+  a sender finds a recipient.
+
 To check before relying on them: in the console's Rules Playground, a read of
 someone else's inbox fails; a chat message from a stranger fails; an
 invitation from a stranger succeeds; a message with another user's `from`
@@ -94,19 +110,25 @@ mailbox owner receives.
   message there; the rest go by Gmail if it is set up, otherwise Hermes says
   they are not on Hermes yet and suggests inviting them.
 - `hermes add` and `hermes accept` also write `/contacts/<uid>/<their uid>`,
-  so the rules let that person's messages in.
+  so the rules let that person's messages in. `hermes remove` deletes that
+  entry again for the account in use.
 - The watch window streams `/inbox/<uid>` (`Accept: text/event-stream`),
   reconnecting with the same backoff as the IMAP watcher, alongside IMAP
-  when Gmail is set up.
+  when Gmail is set up. It asks for messages from the last day onwards
+  (`startAt`) and shows those whose ID it has not seen, because IDs carry the
+  sender's clock and can arrive out of order.
+- A request refused because the ID token expired is repeated once with a new
+  one. A refusal by the rules is not.
 - `hermes inbox` reads the newest entries of `/inbox/<uid>` and
-  `/sent/<uid>` (`orderBy="$key"&limitToLast=<n>`).
+  `/sent/<uid>` (`orderBy="$key"&limitToLast=<n>`), with `endAt` one day
+  ahead so that IDs claiming a later time do not take their places.
 
 ## Limits on the Spark plan
 
 Realtime Database: 100 simultaneous connections (each open watch window is
 one), 1 GB stored and 10 GB downloaded a month. A text message is well under
-a kilobyte. Messages are kept until local history lands; after that, clients
-delete what they have saved.
+a kilobyte. Messages are kept until 0.6; from then on, clients delete each
+message once it is saved in their local history.
 
 ## Configuration
 

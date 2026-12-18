@@ -4,7 +4,7 @@ Hermes is a terminal messenger for plain-text chat, one-to-one or in a small gro
 
 **Status:** an early command-line prototype. It sends and lists chat messages, supports nicknames, friends, group messages and invitations, and has a live chat window in colour that shows new messages as they arrive and sends what you type, with `/r` to answer the last message; see [Roadmap](#roadmap) for what is not built yet.
 
-> **Note:** messages are not yet end-to-end encrypted, so Google can read them, whether they go through Firebase or Gmail. End-to-end encryption is planned.
+> **Note:** messages are not yet end-to-end encrypted, so Google can read them, whether they go through Firebase or Gmail. Hybrid post-quantum end-to-end encryption is planned for 0.7; see [Roadmap](#roadmap).
 
 ## How it works
 
@@ -100,7 +100,7 @@ hermes delete-account
 | `hermes ignore` | | `ADDRESS` | Hides every chat request from an address. |
 | `hermes friends` | | | Lists you, your friends and your groups. |
 | `hermes group` | | `NAME NICK1,NICK2` | Creates or replaces a named group of saved friends. |
-| `hermes remove` | `rm` | `NAME_OR_ADDRESS` | Removes a friend or group by name, or an address's saved app password and Hermes sign-in. |
+| `hermes remove` | `rm` | `NAME_OR_ADDRESS` | Removes a friend or group by name, or an address's saved app password and Hermes sign-in. Removing a friend also stops Firebase from letting their messages into the inbox of the account in use. |
 | `hermes delete-account` | | `[--yes]` | Deletes the Hermes account in use on Firebase: its stored messages, the friends it accepted, the account itself and its sign-in on this computer. Asks you to type the address first (unless `--yes`), and may ask for the Hermes password once. Messages it sent stay with their recipients. |
 
 Every command also accepts `--account ADDRESS` (or `-a`) to use another account; `hermes --version` and `hermes --help` show the version and the built-in help.
@@ -128,6 +128,7 @@ gang movie tonight?         send to a named group
 Recipients follow the same rules as `hermes send`, and one more: the name the window shows on a friend's messages works too, in any case, even when you saved them under another nickname (a friend saved as `bob` who signs as `Bobby` can be answered with `Bobby hi`). If that name could mean two people, the window says so instead of guessing; names with spaces cannot be typed as one word, so use the saved nickname for those. Friends added with `/add` and groups created with `/group` are saved to the settings file and count immediately, without restarting the window: a new friend's messages are shown and they can be messaged, and a new group can be used as a recipient. A message to a group (`gang …`, `/to gang` or `@gang …`) reaches every member as one message that names the group (on Firebase, a copy in each member's inbox; by Gmail, one mail with every member in `To` and the group name in the `X-Hermes-Group` header); incoming group messages show the group name. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
 
 - Only messages whose From address is a saved friend are shown (group members are always saved friends), including ordinary replies written in a mail app, so the rest of your mailbox never appears. An invitation from anyone else is shown once as a chat request, with the bell, to answer with `/accept` or `/ignore`; their other mail is skipped silently. The `--all` option of earlier versions no longer has an effect. Your own mail is not shown again; the window prints what you send as you send it. The From address is not authenticated, so this keeps unwanted mail out of view rather than proving who sent a message.
+- `/r` uses your saved group only if the writer is in it; otherwise it answers the writer and the other recipients of the message.
 - `--quiet` turns off the bell.
 - The window opens with a green **HERMES** heading. Your own name is shown in soft green, friends' names in soft pink, and dates, groups and hints in muted grey; message text keeps your terminal's colour. `hermes inbox` uses the same colours. Colour is used only when output goes to a terminal, and is turned off by setting the `NO_COLOR` environment variable to any value (see https://no-color.org).
 - If the connection to Firebase or Gmail drops, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login or sign-in stops the command instead of retrying. With Gmail, IMAP IDLE is renewed every nine minutes, before Gmail drops an idle connection.
@@ -136,7 +137,7 @@ Recipients follow the same rules as `hermes send`, and one more: the name the wi
 
 ### Nicknames, friends and groups
 
-- **Your nickname** is sent with every message (by Gmail, as the display name of your From address), so recipients see it. Hermes shows a sender's own nickname when their message carries one, otherwise your nickname for that friend, otherwise the address.
+- **Your nickname** is sent with every message (by Gmail, as the display name of your From address), so recipients see it. Hermes shows a sender's own nickname when their message carries one, otherwise your nickname for that friend, otherwise the address. If that name belongs to someone else you know here (another friend, a group or you), who really sent it follows in brackets, as in `Carol (bob)`.
 - **Friends** map a nickname (letters, digits, `-`, `_` or `.`) to an address. Recipients can be nicknames, group names or full addresses, separated by commas.
 - **Group messages** are one mail with every recipient in `To`, so replies stay in one conversation. A message sent to a named group carries an `X-Hermes-Group` header; inbox marks group messages with the group name, or lists the other recipients.
 - **`hermes remove`** removes a friend (also from every group; a group left empty is deleted) or a group by name. Given an address, it deletes that address's app password and Hermes sign-in from the system keyring and, if it is the saved default account, clears the default. It reports what it removed, or that nothing was saved.
@@ -151,7 +152,7 @@ Hermes shows chat only from people you have accepted. To start chatting:
 
 Adding someone with `hermes add` works the same way from your side: they get your invitation as a chat request. A request line shows only the sender's name and address, never text from the mail. An invitation sent by email is readable in an ordinary mail app too, and says how to accept, so a friend who has not installed Hermes yet still understands it. Invitations are marked as such (a `kind` on Firebase, the `X-Hermes-Kind` header in mail). On Firebase the sender's address is checked against their verified sign-in; in mail the From address is not authenticated, so a request shows who the mail claims to be from.
 
-Names and message text from other people are shown with control characters removed, so mail cannot send escape sequences to your terminal.
+Names and message text from other people are shown with control and invisible characters removed, so they cannot send escape sequences to your terminal or disguise a name. Names stay on one line, and later lines of a message are indented, so a message cannot imitate one from somebody else. Text longer than 10,000 characters (possible only by mail) is cut, and says so. Mail naming more than one sender is skipped. A request from an address with characters a shell could act on is shown without a command to copy; answer it in the chat window.
 
 ### Hermes on Firebase
 
@@ -166,21 +167,23 @@ After that, every command works as before:
 
 - A message to a friend who uses Hermes on Firebase goes into their Hermes inbox and appears in their chat window within a second or two. Friends who do not use it yet get the message by Gmail when Gmail is set up; otherwise Hermes says who could not be reached.
 - Each person's inbox can be read only by them. A message is let into it only from someone they have accepted (saved as a friend), except invitations, which arrive as chat requests, as with mail. `hermes add`, `hermes accept` and the chat window record the people you accept, and the chat window catches up on friends who joined later.
+- A message through Firebase can be up to 4000 characters long; a longer one is refused before anything is sent.
 - `hermes inbox` and `hermes requests` show messages from both Firebase and Gmail, in time order.
 
 How it works, the data layout and the security rules: [docs/firebase.md](docs/firebase.md).
 
 ### Settings file
 
-`hermes setup`, `hermes add`, `hermes group`, `hermes accept` and `hermes ignore` store your default account, nickname, friends, groups and ignored addresses in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). The nickname of the default account is `name`; other accounts used on the same computer keep theirs under `[names]`, so each sends under its own nickname. A `[firebase]` section may set `api_key` and `database_url` to use another Firebase project; whether an account is signed in to Hermes is decided by its sign-in in the keyring. The app password and the Hermes sign-in are never stored there. To use another account for one command, pass `--account` before the recipients, or set the `HERMES_ACCOUNT` environment variable; both override the saved default.
+`hermes setup`, `hermes add`, `hermes group`, `hermes accept` and `hermes ignore` store your default account, nickname, friends, groups and ignored addresses in `hermes/config.toml` under your user configuration folder (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere). The nickname of the default account is `name`; other accounts used on the same computer keep theirs under `[names]`, so each sends under its own nickname. A `[firebase]` section may set `api_key` and `database_url` to use another Firebase project; whether an account is signed in to Hermes is decided by its sign-in in the keyring. The app password and the Hermes sign-in are never stored there. To use another account for one command, pass `--account` before the recipients, or set the `HERMES_ACCOUNT` environment variable; both override the saved default. The file can be edited by hand; if a name or address in it cannot be used, Hermes says which and changes nothing.
 
 ## Security notes
 
 - The app password is stored only in the operating system keyring (Windows Credential Manager or the Secret Service on Linux). It is never written to a file or printed.
 - An app password grants access to the whole mailbox. It can be revoked at any time from your Google Account.
 - The Hermes sign-in is a Firebase refresh token, kept in the same keyring under the service name `hermes-firebase`. The Hermes password itself is not stored. `hermes remove <address>` deletes the token.
-- Messages are not yet end-to-end encrypted. Gmail stores them as readable text, and so does the Firebase database, which Google runs and the project owner can read in the Firebase console. Treat Hermes chat like ordinary email until OpenPGP encryption is added (see [Roadmap](#roadmap)).
-- All connections use TLS: IMAP and SMTP with implicit TLS, and HTTPS to Firebase; the HTTP client refuses plain HTTP.
+- Messages are not yet end-to-end encrypted. Gmail stores them as readable text, and so does the Firebase database, which Google runs and the project owner can read in the Firebase console. Treat Hermes chat like ordinary email until end-to-end encryption is added (see [Roadmap](#roadmap)).
+- All connections use TLS: IMAP and SMTP with implicit TLS, and HTTPS to Firebase; the HTTP client refuses plain HTTP. Firebase takes the sign-in token as part of the request address, so Hermes leaves addresses out of the errors it shows.
+- Firebase keeps every message until its owner deletes their account; 0.6 changes that. Planned work on these and other known gaps is ranked in the [Roadmap](#roadmap).
 
 ## Building
 
@@ -207,17 +210,26 @@ Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
 - **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`.
 
-Planned, in order:
+Planned, in order. Security comes first, ranked by who could use the gap and what they would gain:
 
-| Version | What |
-|---|---|
-| 0.6 | Local message history that survives a restart, after which delivered messages can be removed from Firebase |
-| 0.7 | A setup wizard: `hermes` alone guides a first-time user; for Gmail it checks the login and writes a ready filter |
-| 0.8 | A full-screen terminal chat view: chat list, open chat and prompt |
-| 0.9 | Published Linux release builds next to the Windows ones, with one checksums file |
-| 0.10 | OpenPGP end-to-end encryption, using keys exported from OpenKeychain |
-| 1.0 | Hermes 1: everything above tested with friends on Windows and Linux |
-| 2.0 | Hermes 2: an optional real-time relay on a phone, with Firebase and email as the fallback |
+| Version | What | Why at this place |
+|---|---|---|
+| 0.5.1 | The fixes listed as unreleased in the changelog, and stricter database rules: message IDs must have the form Hermes gives them, the time must be the server's own, and the recipient list is limited | Any stranger with an account can send an invitation, so these gaps are open to everyone today |
+| 0.6 | Messages are deleted from the Realtime Database once delivered, and history is kept only on your computer. No sent copies in the database, and one waiting invitation per sender | The database now keeps every message as readable text; what is not stored cannot leak. The invitation limit stops strangers from flooding an inbox |
+| 0.7 | Hybrid post-quantum end-to-end encryption, so the database never holds readable text (details below) | Covers the time before delivery, and the project owner |
+| 0.8 | Sign-in and sender checks: sign out everywhere, the API key restricted to the calls Hermes makes, a longer minimum password, and a warning on mail whose sender Gmail could not verify | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |
+| 0.9 | A setup wizard: `hermes` alone guides a first-time user; for Gmail it checks the login and writes a ready filter | |
+| 0.10 | A full-screen terminal chat view: chat list, open chat and prompt | |
+| 0.11 | Published Linux release builds next to the Windows ones, with one checksums file | |
+| 1.0 | Hermes 1: everything above tested with friends on Windows and Linux | |
+| 2.0 | Hermes 2: an optional real-time relay on a phone, with Firebase and email as the fallback | |
+
+The plan for 0.7 (nothing of it is built yet):
+
+- **Keys:** each message key comes from two exchanges, X25519 and ML-KEM (crates `x25519-dalek` and `ml-kem`). Both shared secrets are combined into one key, so a message stays secret as long as either of the two holds, also against someone who records it now and has a quantum computer later.
+- **Messages:** encrypted with ChaCha20-Poly1305, which also detects changes.
+- **Checking a key:** Hermes shows a short fingerprint for each chat that both people compare over another channel, like Signal's safety numbers, and warns when a friend's key changes. Without that check, whoever runs the database could hand out a key of their own.
+- **Still to decide:** how a message proves who wrote it (the two exchanges alone do not), and whether old messages stay secret if a key is stolen later. What encryption will not hide: who writes to whom, and when.
 
 ## License
 
