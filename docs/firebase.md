@@ -22,7 +22,8 @@ lets a user sign in with an email address and a password chosen for Hermes.
 |---|---|---|
 | Database | Realtime Database | Its REST API streams changes over HTTPS as server-sent events, so a Rust client needs no Firebase SDK. Firestore's live updates are offered through its client SDKs, not its REST API. |
 | Sign-in | Firebase Authentication, email and password, over its REST API | Works from a terminal with no browser step. The email must be verified before the rules allow any access, so nobody can act as an address they do not own. |
-| Message layout | One copy per recipient, in `/inbox/<uid>`, plus one in the sender's `/sent/<uid>` | Each inbox is readable only by its owner, so only the people a message was sent to can read it. One stream per running client. |
+| Message layout | One copy per recipient, in `/inbox/<uid>`, deleted once the recipient has saved it | Each inbox is readable only by its owner, so only the people a message was sent to can read it. One stream per running client. |
+| History | SQLite file on each computer (`src/history.rs`) | What is not stored in the database cannot leak from it. |
 | Gmail | Kept as an optional fallback | Used for people who are not on Hermes's Firebase yet, and for invitations to people who do not use Hermes. A Firebase-only user needs no app password. |
 
 Messages are still readable by Google, as with Gmail, until end-to-end
@@ -34,15 +35,15 @@ encryption (planned for 0.7) encrypts them on the sender's machine.
 /emailToUid/<email key>        = <uid>          written by that user only
 /contacts/<uid>/<other uid>    = true           the people <uid> has accepted
 /inbox/<uid>/<push id>         = message        readable by <uid> only
-/sent/<uid>/<push id>          = message        readable by <uid> only
+/inbox/<uid>/<sender's uid>    = invitation     readable by <uid> only
+/sent/<uid>/<push id>          = message        only from versions before 0.6
 ```
 
 An email key is the address without a plus tag, in lower case, with `.`
 written as `,`. A message has `from` (the sender's uid), `fromEmail`,
 `fromName`, `to` (every recipient's address), `group`, `body`, `sentAt`
 (set by the server) and `kind` (`chat`, `invite` or `accept`). A message is
-written into every recipient's inbox and the sender's sent folder in one
-multi-path update.
+written into every recipient's inbox in one multi-path update.
 
 ## Security rules
 
@@ -65,7 +66,11 @@ multi-path update.
   someone `<uid>` has accepted, or by anyone when it is an invitation (it
   then shows as a chat request). Messages cannot be changed afterwards;
   only the owner can delete them.
-- Every message must have an ID of the form Hermes makes and exactly the known
+- Someone `<uid>` has not accepted can write only to
+  `/inbox/<uid>/<their own uid>`, and only an invitation. While one is there it
+  cannot be replaced, so each sender has at most one waiting. Nothing but an
+  invitation can be stored in that place.
+- Every other message must have an ID of the form Hermes makes. All have exactly the known
   fields, none with a priority:
 
 | Field | Must be |
@@ -82,14 +87,14 @@ multi-path update.
 - An invitation, which any stranger may send, has one recipient, no group and
   at most 1000 characters.
 
-Known gaps. The first is planned for 0.6:
+Known gaps:
 
-- Invitations are not limited in number, so a stranger can fill an inbox.
-  Planned: one place per sender for a waiting invitation.
-- Rules cannot count, so a verified user can also fill their own sent folder
-  and contacts.
-- The time inside a message ID is the sender's. The client asks for IDs up to
-  one day ahead and does not rely on their order.
+- Invitations are limited for each account, not in all. Someone with many
+  verified accounts can still send one from each.
+- Rules cannot count, so a verified user can fill their own contacts and the
+  inboxes of people who accepted them. `/sent` stays writable so that versions
+  before 0.6 can still send.
+- The time inside a message ID is the sender's. The client does not use it.
 - The text of a message and a name may hold control characters and invisible
   ones. The client removes them when it shows them.
 - Any verified user can ask whether an address uses Hermes, which is also how
@@ -109,9 +114,9 @@ Playground. It tests what is in the editor, published or not:
 1. The rules are accepted without an error or a warning.
 2. Signed in with a verified address, a read of one's own inbox succeeds; with
    `email_verified` set to `false` it fails; a read of someone else's fails.
-3. An invitation from a stranger succeeds. The same as `chat` fails, and so
-   does one with another user's `from`, the ID `zzzzzzzzzzzzzzzzzzzz`, a `to`
-   that is a text, or `sentAt` set to 1.
+3. An invitation from a stranger under their own uid succeeds. The same as
+   `chat` fails, and so does one with another user's `from`, under a push ID, under
+   another uid, with a `to` that is a text, or with `sentAt` set to 1.
 4. A `set` of `{"z": "hi"}` at `/inbox/<uid>/<id>/extra/x/y` fails. The rules
    rely on Firebase also checking the levels above the place written to. This
    write fails for other reasons too, so it does not prove that by itself. Two
@@ -122,8 +127,9 @@ Playground. It tests what is in the editor, published or not:
    `/emailToUid/a,b,c@gmail,com`, and nobody else can. The Playground takes only
    objects as data, so use `update` at `/emailToUid` with the key in the data.
 
-The rules of 0.5.2 passed all five on 18 December 2026, before being published,
-and 18 more cases on lengths, patterns and sent copies. Firebase counts
+The rules of 0.5.2 passed the checks of that time on 18 December 2026, and 18
+more cases on lengths, patterns and sent copies, and were then published. The
+rules of 0.6 have not been checked in the Playground yet. Firebase counts
 `length` in UTF-16 units. After publishing, a chat between two accounts, both ways, shows that the server's
 time is accepted (`sentAt` must equal `now`).
 
@@ -154,23 +160,26 @@ mailbox owner receives.
 - `hermes add` and `hermes accept` also write `/contacts/<uid>/<their uid>`,
   so the rules let that person's messages in. `hermes remove` deletes that
   entry again for the account in use.
+- Receiving is always: save in the history, show, delete from the database. If
+  Hermes stops before deleting, the message is read again, found in the history
+  by sender and ID, and deleted. An error while saving deletes nothing.
 - The watch window streams `/inbox/<uid>` (`Accept: text/event-stream`),
   reconnecting with the same backoff as the IMAP watcher, alongside IMAP
-  when Gmail is set up. It asks for messages from the last day onwards
-  (`startAt`) and shows those whose ID it has not seen, because IDs carry the
-  sender's clock and can arrive out of order.
+  when Gmail is set up. It shows what was added to the history since it last
+  looked, also when another Hermes on the same computer added it.
+- Accepting someone writes the contact and deletes their waiting invitation in
+  one update. An ignored invitation stays, which keeps its place taken.
 - A request refused because the ID token expired is repeated once with a new
   one. A refusal by the rules is not.
-- `hermes inbox` reads the newest entries of `/inbox/<uid>` and
-  `/sent/<uid>` (`orderBy="$key"&limitToLast=<n>`), with `endAt` one day
-  ahead so that IDs claiming a later time do not take their places.
+- `hermes inbox` first collects `/inbox/<uid>`, and `/sent/<uid>` for what older
+  versions left there, in pages (`orderBy="$key"&startAt=…&limitToFirst=200`), and
+  then shows the history.
 
 ## Limits on the Spark plan
 
 Realtime Database: 100 simultaneous connections (each open watch window is
 one), 1 GB stored and 10 GB downloaded a month. A text message is well under
-a kilobyte. Messages are kept until 0.6; from then on, clients delete each
-message once it is saved in their local history.
+a kilobyte, and clients delete each one once it is saved in their local history.
 
 ## Configuration
 

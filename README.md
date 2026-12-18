@@ -101,7 +101,7 @@ hermes delete-account
 | `hermes friends` | | | Lists you, your friends and your groups. |
 | `hermes group` | | `NAME NICK1,NICK2` | Creates or replaces a named group of saved friends. |
 | `hermes remove` | `rm` | `NAME_OR_ADDRESS` | Removes a friend or group by name, or an address's saved app password and Hermes sign-in. Removing a friend also stops Firebase from letting their messages into the inbox of the account in use. |
-| `hermes delete-account` | | `[--yes]` | Deletes the Hermes account in use on Firebase: its stored messages, the friends it accepted, the account itself and its sign-in on this computer. Asks you to type the address first (unless `--yes`), and may ask for the Hermes password once. Messages it sent stay with their recipients. |
+| `hermes delete-account` | | `[--yes]` | Deletes the Hermes account in use on Firebase: its messages there, the friends it accepted, the account itself and its sign-in on this computer. The history on this computer stays. Asks you to type the address first (unless `--yes`), and may ask for the Hermes password once. Messages it sent stay with their recipients. |
 
 Every command also accepts `--account ADDRESS` (or `-a`) to use another account; `hermes --version` and `hermes --help` show the version and the built-in help.
 
@@ -169,6 +169,8 @@ After that, every command works as before:
 - Each person's inbox can be read only by them. A message is let into it only from someone they have accepted (saved as a friend), except invitations, which arrive as chat requests, as with mail. `hermes add`, `hermes accept` and the chat window record the people you accept, and the chat window catches up on friends who joined later.
 - A message through Firebase can be up to 4000 characters long and go to at most 50 people; anything more is refused before it is sent.
 - `hermes inbox` and `hermes requests` show messages from both Firebase and Gmail, in time order.
+- Messages from Firebase are kept in a history on your computer and deleted from the database once they are there. The chat window opens with the latest of them. If you use one account on two computers, each message stays on the one that collects it first.
+- Someone you have not accepted can have one chat request waiting for you. It stays until you accept it; if you ignore it, it keeps its place and no other comes from them.
 
 How it works, the data layout and the security rules: [docs/firebase.md](docs/firebase.md).
 
@@ -183,7 +185,8 @@ How it works, the data layout and the security rules: [docs/firebase.md](docs/fi
 - The Hermes sign-in is a Firebase refresh token, kept in the same keyring under the service name `hermes-firebase`. The Hermes password itself is not stored. `hermes remove <address>` deletes the token.
 - Messages are not yet end-to-end encrypted. Gmail stores them as readable text, and so does the Firebase database, which Google runs and the project owner can read in the Firebase console. Treat Hermes chat like ordinary email until end-to-end encryption is added (see [Roadmap](#roadmap)).
 - All connections use TLS: IMAP and SMTP with implicit TLS, and HTTPS to Firebase; the HTTP client refuses plain HTTP. Firebase takes the sign-in token as part of the request address, so Hermes leaves addresses out of the errors it shows.
-- Firebase keeps every message until its owner deletes their account; 0.6 changes that. Planned work on these and other known gaps is ranked in the [Roadmap](#roadmap).
+- Firebase holds a message only until the recipient's Hermes collects it; then it is saved on their computer and deleted from the database. A chat request waits there until it is answered. The history file, `history.db` in the settings folder, holds your messages as readable text; other ordinary users of the computer cannot open it.
+- Planned work on these and other known gaps is ranked in the [Roadmap](#roadmap).
 
 ## Building
 
@@ -208,13 +211,12 @@ HERMES_FIREBASE_API_KEY=<Web API key> HERMES_FIREBASE_DATABASE_URL=https://<proj
 
 Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
-- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules.
+- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender.
 
 Planned, in order. Security comes first, ranked by who could use the gap and what they would gain:
 
 | Version | What | Why at this place |
 |---|---|---|
-| 0.6 | Messages are deleted from the Realtime Database once delivered, and history is kept only on your computer. No sent copies in the database, and one waiting invitation per sender | The database now keeps every message as readable text; what is not stored cannot leak. The invitation limit stops strangers from flooding an inbox |
 | 0.7 | Hybrid post-quantum end-to-end encryption, so the database never holds readable text (details below) | Covers the time before delivery, and the project owner |
 | 0.8 | Sign-in and sender checks: sign out everywhere, the API key restricted to the calls Hermes makes, a longer minimum password, and a warning on mail whose sender Gmail could not verify | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |
 | 0.9 | A setup wizard: `hermes` alone guides a first-time user; for Gmail it checks the login and writes a ready filter | |
