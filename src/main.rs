@@ -28,6 +28,8 @@ mod contacts;
 mod firebase;
 mod invite;
 mod message;
+#[cfg(test)]
+mod rules;
 mod secrets;
 mod style;
 #[cfg(test)]
@@ -1338,10 +1340,15 @@ mod tests {
         let mut settings = two_friends(&path);
         save_group(&mut settings, "gang", "erin,bob", Some(&path)).unwrap();
         let before = settings.clone();
-        for bad in ["nobody", "bo", "two words", "", "bob,erin", "bob@"] {
-            let _ = remove(bad, &mut settings, Some(&path));
+        for unknown in ["nobody", "bo"] {
+            remove(unknown, &mut settings, Some(&path)).unwrap();
+            assert_eq!(settings, before, "{unknown:?}");
+        }
+        for bad in ["two words", "", "bob,erin", "bob@"] {
+            assert!(remove(bad, &mut settings, Some(&path)).is_err(), "{bad:?}");
             assert_eq!(settings, before, "{bad:?}");
         }
+        assert_eq!(Settings::load(&path).unwrap(), before);
         remove(" BOB ", &mut settings, Some(&path)).unwrap();
         assert!(!settings.friends.contains_key("bob") && settings.friends.contains_key("erin"));
         assert_eq!(settings.groups["gang"], vec!["erin".to_owned()]);

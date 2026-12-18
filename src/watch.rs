@@ -217,12 +217,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_is_renewed_well_inside_the_rfc_limit() {
-        assert!(IDLE_REFRESH < Duration::from_secs(29 * 60));
-        assert!(IDLE_REFRESH >= Duration::from_secs(60));
-    }
-
-    #[test]
     fn idle_is_renewed_before_gmail_drops_an_idle_connection() {
         // Gmail has been seen resetting connections left in IDLE for ten minutes.
         assert!(IDLE_REFRESH < Duration::from_secs(10 * 60));

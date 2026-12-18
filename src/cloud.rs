@@ -292,6 +292,11 @@ impl Cloud {
     /// Records the user's address, so others can find them.
     pub async fn register(&self) -> Result<()> {
         let key = firebase::email_key(&self.account)?;
+        // The rules change the address to lower case, which turns some other
+        // letters into ASCII ones, so they take only plain ASCII addresses.
+        if !self.account.is_ascii() {
+            bail!("{} has letters outside A to Z, which Hermes on Firebase does not take in an address", self.account);
+        }
         let uid = self.uid().await?;
         self.request(Method::PUT, &format!("emailToUid/{key}"), None, Some(&json!(uid))).await.map(drop)
     }
@@ -336,7 +341,7 @@ impl Cloud {
         Envelope {
             from: uid,
             from_email: self.account.clone(),
-            from_name: message.from_name.clone(),
+            from_name: message.from_name.as_deref().map(|name| shorten(name, firebase::MAX_FROM_NAME_LEN)),
             to: message.to.iter().map(|address| base_address(address)).collect(),
             group: message.group.clone(),
             body: message.body.clone(),
@@ -348,13 +353,17 @@ impl Cloud {
     /// Delivers `message` into the inboxes of `recipient_uids` and the
     /// user's sent folder, in one update.
     ///
-    /// A message the rules would refuse for its length is refused here, with
-    /// the reason; the rules only say "Permission denied". Length is counted
+    /// A message the rules would refuse for its length or its number of
+    /// recipients is refused here, with the reason; the rules only say
+    /// "Permission denied". Length is counted
     /// in UTF-16 units, the larger of the usual ways to count.
     pub async fn send(&self, message: &OutgoingMessage, recipient_uids: &[String]) -> Result<()> {
         let length = message.body.encode_utf16().count();
         if length > firebase::MAX_BODY_LEN {
             bail!("the message is {length} characters long; Hermes on Firebase takes at most {}", firebase::MAX_BODY_LEN);
+        }
+        if message.to.len() > firebase::MAX_RECIPIENTS {
+            bail!("{} recipients are too many; Hermes on Firebase takes at most {}", message.to.len(), firebase::MAX_RECIPIENTS);
         }
         let update = firebase::fan_out(&self.envelope(message, self.uid().await?), &new_push_id(), recipient_uids);
         self.request(Method::PATCH, "", None, Some(&update)).await.map(drop)
@@ -556,6 +565,17 @@ impl Seen {
     }
 }
 
+/// The start of `text` that fits in `limit` UTF-16 units, the way the rules
+/// count. A nickname may have 40 characters, and an emoji is two units.
+fn shorten(text: &str, limit: usize) -> String {
+    let mut units = 0;
+    let fits = |c: &char| {
+        units += c.len_utf16();
+        units <= limit
+    };
+    text.chars().take_while(fits).collect::<String>().trim_end().to_owned()
+}
+
 /// The `error` text of a database error reply, or the reply itself.
 fn database_error(body: &str) -> String {
     serde_json::from_str::<Value>(body)
@@ -657,7 +677,7 @@ pub(crate) mod tests {
         run(async {
             for (stream, expected) in [
                 ("event: cancel\ndata: null\n\n", "no longer allowed"),
-                ("event: put\ndata: {\"path\":\n\n", ""),
+                ("event: put\ndata: {\"path\":\n\n", "EOF while parsing"),
                 ("", "closed"),
             ] {
                 let server = database(move |_| Reply::ok(stream)).await;
@@ -913,8 +933,8 @@ pub(crate) mod tests {
                 (503, "", "503"),
                 (404, r#"{"error":"404 Not Found"}"#, "404"),
                 (429, r#"{"error":{"nested":1}}"#, "429"),
-                (200, "<html>sign in to the hotel Wi-Fi</html>", ""),
-                (200, "", ""),
+                (200, "<html>sign in to the hotel Wi-Fi</html>", "not JSON"),
+                (200, "", "not JSON"),
             ] {
                 let server = database(move |_| Reply::Full(status, body.into())).await;
                 let error = format!("{:#}", cloud(&server).uid_for("bob@example.com").await.unwrap_err());
@@ -1075,6 +1095,44 @@ pub(crate) mod tests {
                 assert!(error.to_string().contains("4000"), "{error}");
             }
             assert_eq!(server.requests().len(), before, "nothing was sent");
+        });
+    }
+
+    #[test]
+    fn too_many_recipients_are_refused_before_sending() {
+        run(async {
+            let server = database(|_| Reply::ok("null")).await;
+            let cloud = cloud(&server);
+            let mut message = outgoing("hi");
+            message.to = (0..50).map(|at| format!("friend{at}+hermes@example.com")).collect();
+            cloud.send(&message, &["u2".into()]).await.unwrap();
+            let before = server.requests().len();
+            message.to.push("bob@example.com".into());
+            let error = cloud.send(&message, &["u2".into()]).await.unwrap_err().to_string();
+            assert!(error.contains("51") && error.contains("at most 50"), "{error}");
+            assert_eq!(server.requests().len(), before, "nothing was sent");
+        });
+    }
+
+    #[test]
+    fn names_are_shortened_to_what_the_rules_count() {
+        assert_eq!(shorten("Alice", 40), "Alice");
+        assert_eq!(shorten(&"n".repeat(40), 40).len(), 40);
+        assert_eq!(shorten(&"\u{1f600}".repeat(40), 40), "\u{1f600}".repeat(20));
+        assert_eq!(shorten("abc\u{1f600}", 4), "abc", "never half a character");
+        assert_eq!(shorten("ab cd", 3), "ab", "no space left at the end");
+    }
+
+    #[test]
+    fn an_address_the_rules_refuse_is_not_registered() {
+        run(async {
+            let server = database(|_| Reply::ok("null")).await;
+            for account in ["ren\u{e9}@example.com", "\u{212a}im@example.com"] {
+                let cloud = Cloud { account: account.into(), ..cloud(&server) };
+                let error = cloud.register().await.unwrap_err().to_string();
+                assert!(error.contains("outside A to Z"), "{error}");
+            }
+            assert!(server.requests().is_empty(), "nothing was sent");
         });
     }
 

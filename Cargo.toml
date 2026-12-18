@@ -36,6 +36,8 @@ libc = "=0.2.191"
 # Tests talk to a local HTTPS server with a certificate made for the run.
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"] }
+# Evaluates the patterns in the security rules.
+regex-lite = "=0.1.9"
 
 [profile.release]
 strip = true
