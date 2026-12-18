@@ -22,11 +22,12 @@ use serde_json::{Map, Value, json};
 use cases::{Case, NEW_ID, NOW, Op, fixture, message, user};
 use engine::{Database, Expr, Node, Reading, Rules};
 
+use crate::cloud::Cloud;
 use crate::cloud::tests::{cloud, database, outgoing, run};
 use crate::firebase::{self, Envelope};
 use crate::invite::{accept_text, invite_text};
 use crate::message::Kind;
-use crate::testing::{Reply, Request};
+use crate::testing::{FakeFirebase, Reply, Request};
 
 const FILE: &str = include_str!("../firebase/database.rules.json");
 
@@ -165,7 +166,7 @@ fn guarded(stored: Arc<Mutex<Database>>) -> impl Fn(&Request) -> Reply + Send + 
         let body = || serde_json::from_str::<Value>(&request.body).unwrap();
         let writes = match request.method.as_str() {
             "GET" if rules.can_read(&database, &auth, NOW, &path, Reading::default()) => {
-                return Reply::ok(database.at(&path).map_or(Value::Null, Node::to_json));
+                return Reply::ok(page(database.at(&path).map_or(Value::Null, Node::to_json), &request.target));
             }
             "GET" => return Reply::Full(401, r#"{"error":"Permission denied"}"#.into()),
             "PUT" => vec![(path, body())],
@@ -181,6 +182,16 @@ fn guarded(stored: Arc<Mutex<Database>>) -> impl Fn(&Request) -> Reply + Send + 
     }
 }
 
+/// Applies `startAt` and `limitToFirst` of a query by key, as Firebase does.
+fn page(found: Value, target: &str) -> Value {
+    let option = |name: &str| target.split('&').find_map(|part| part.strip_prefix(name)).map(percent_decode);
+    let Value::Object(children) = found else { return found };
+    let start = option("startAt=").map(|key| key.trim_matches('"').to_owned()).unwrap_or_default();
+    let count = option("limitToFirst=").map_or(usize::MAX, |count| count.parse().unwrap());
+    let page: Map<String, Value> = children.into_iter().filter(|(key, _)| *key >= start).take(count).collect();
+    if page.is_empty() { Value::Null } else { Value::Object(page) }
+}
+
 fn percent_decode(text: &str) -> String {
     let mut parts = text.split('%');
     let mut decoded = parts.next().unwrap().as_bytes().to_vec();
@@ -191,25 +202,44 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8(decoded).unwrap()
 }
 
+/// The client of alice (`u1`) on a database that starts as `start`, guarded
+/// by the real rules.
+async fn under_the_rules(start: Value) -> (Arc<Mutex<Database>>, FakeFirebase, Cloud) {
+    let stored = Arc::new(Mutex::new(Database::from_json(&start, NOW)));
+    let server = database(guarded(Arc::clone(&stored))).await;
+    let cloud = cloud(&server);
+    (stored, server, cloud)
+}
+
+fn count(stored: &Mutex<Database>, path: &str) -> usize {
+    stored.lock().unwrap().at(path).map_or(0, |node| node.children.len())
+}
+
+/// A message to alice as it is stored.
+fn stored_message(from: &str, kind: &str, sent_at: u64) -> Value {
+    json!({ "from": from, "fromEmail": format!("{from}@example.com"), "to": ["alice@example.com"], "body": "old",
+        "sentAt": sent_at, "kind": kind })
+}
+
 /// Everything the client does with the database, under the real rules: sign
-/// up, accept, send each kind, read, remove a friend and delete the account.
+/// up, accept, send each kind, collect, remove a friend and delete the account.
 #[test]
 fn the_client_works_under_the_rules_from_sign_up_to_deletion() {
     run(async {
-        // Stored before 0.5.2, when the sender could choose any ID.
-        let old = json!({ "zz?old id": { "from": "u2", "fromEmail": "bob@example.com", "to": ["alice@example.com"],
-            "body": "old", "sentAt": 1, "kind": "chat" } });
-        let start = json!({
-            "emailToUid": { "bob@example,com": "u2" }, "contacts": { "u2": { "u1": true } }, "inbox": { "u1": old },
-        });
-        let stored = Arc::new(Mutex::new(Database::from_json(&start, NOW)));
-        let server = database(guarded(Arc::clone(&stored))).await;
-        let cloud = cloud(&server);
-        let count = |path: &str| stored.lock().unwrap().at(path).map_or(0, |node| node.children.len());
-
+        let (stored, _server, cloud) = under_the_rules(json!({
+            "emailToUid": { "bob@example,com": "u2" },
+            "contacts": { "u2": { "u1": true } },
+            // Left by versions before 0.5.2 (any ID) and before 0.6 (sent copies).
+            "inbox": { "u1": { "zz?old id": stored_message("u2", "chat", 1), "u2": stored_message("u2", "invite", 2) } },
+            "sent": { "u1": { "-Nold": stored_message("u1", "chat", 3) } },
+        }))
+        .await;
         cloud.register().await.unwrap();
         assert_eq!(cloud.uid_for("bob+hermes@example.com").await.unwrap().as_deref(), Some("u2"));
+        cloud.collect().await.unwrap();
+        assert_eq!((count(&stored, "inbox/u1"), count(&stored, "sent/u1")), (1, 0), "only the invitation waits");
         cloud.accept_contact("u2").await.unwrap();
+        assert_eq!((count(&stored, "inbox/u1"), count(&stored, "contacts/u1")), (0, 1));
         for kind in [Kind::Chat, Kind::Invite, Kind::Accept] {
             let mut message = outgoing("hello");
             message.kind = kind;
@@ -219,15 +249,54 @@ fn the_client_works_under_the_rules_from_sign_up_to_deletion() {
         }
         let error = cloud.send(&outgoing("hi"), &["u2".into(), "u3".into()]).await.unwrap_err().to_string();
         assert!(error.contains("Permission denied"), "u3 has not accepted alice: {error}");
-        assert_eq!((count("inbox/u2"), count("sent/u1"), count("inbox/u3")), (3, 3, 0));
-        assert_eq!(cloud.recent(20).await.unwrap().len(), 4);
+        assert_eq!((count(&stored, "inbox/u2"), count(&stored, "inbox/u3"), count(&stored, "sent")), (3, 0, 0));
+        assert_eq!(cloud.recent(20).unwrap().len(), 5, "two old messages and three sent ones");
 
         assert!(cloud.revoke_contact("bob@example.com").await.unwrap());
-        assert_eq!(count("contacts/u1"), 0);
+        assert_eq!(count(&stored, "contacts/u1"), 0);
         cloud.accept_contact("u2").await.unwrap();
-        assert_eq!(cloud.delete_data().await.unwrap(), 4);
-        assert_eq!((count("inbox/u1"), count("sent/u1"), count("contacts/u1")), (0, 0, 0));
-        assert!(stored.lock().unwrap().at("emailToUid/alice@example,com").is_none());
-        assert_eq!(count("inbox/u2"), 3, "what alice sent stays with bob");
+        let late = json!({ "-Nlate": stored_message("u2", "chat", 9) });
+        let whole = json!({ "inbox": { "u1": late, "u2": {} }, "contacts": { "u1": { "u2": true } }, "emailToUid": { "alice@example,com": "u1" } });
+        *stored.lock().unwrap() = Database::from_json(&whole, NOW);
+        assert_eq!(cloud.delete_data().await.unwrap(), 1);
+        assert_eq!(*stored.lock().unwrap(), Database::default(), "nothing of alice is left");
+    });
+}
+
+#[test]
+fn a_stranger_gets_one_invitation_in_until_it_is_answered() {
+    run(async {
+        let (stored, _server, cloud) = under_the_rules(json!({})).await;
+        let mut invite = outgoing("hello");
+        invite.kind = Kind::Invite;
+        cloud.send(&invite, &["u9".into()]).await.unwrap();
+        for _ in 0..3 {
+            let error = format!("{:#}", cloud.send(&invite, &["u9".into()]).await.unwrap_err());
+            assert!(error.contains("still waiting"), "{error}");
+        }
+        assert_eq!(count(&stored, "inbox/u9"), 1);
+        assert_eq!(cloud.recent(20).unwrap().len(), 1, "refused ones do not look sent");
+        // Once u9 has answered and cleared it, there is room for another.
+        *stored.lock().unwrap() = Database::default();
+        cloud.send(&invite, &["u9".into()]).await.unwrap();
+    });
+}
+
+#[test]
+fn a_full_inbox_is_collected_page_by_page() {
+    run(async {
+        // More waiting invitations than fit in two pages sort after the chat
+        // messages, and more than two pages of those come first.
+        let chats = (0..450).map(|at| (firebase::push_id(NOW + at, [1; 12]), stored_message("u2", "chat", NOW + at)));
+        let invites = (0..450).map(|at| (format!("x{at:03}"), stored_message(&format!("x{at:03}"), "invite", at + 1)));
+        let inbox: Map<String, Value> = chats.chain(invites).collect();
+        let (stored, server, cloud) = under_the_rules(json!({ "inbox": { "u1": inbox } })).await;
+        cloud.collect().await.unwrap();
+        assert_eq!(count(&stored, "inbox/u1"), 450, "the invitations");
+        assert_eq!(cloud.recent(1000).unwrap().len(), 900);
+        assert_eq!(cloud.invitations(1000).unwrap().len(), 450);
+        assert!(server.database_requests().len() < 12, "{} requests", server.database_requests().len());
+        cloud.collect().await.unwrap();
+        assert_eq!(cloud.recent(1000).unwrap().len(), 900, "nothing doubled");
     });
 }

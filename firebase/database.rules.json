@@ -23,7 +23,7 @@
       "$uid": {
         ".read": "auth !== null && auth.token.email_verified === true && auth.uid === $uid",
         "$messageId": {
-          ".write": "auth !== null && auth.token.email_verified === true && ((auth.uid === $uid && !newData.exists()) || (!data.exists() && $messageId.matches(/^-[0-9A-Za-z_-]{19}$/) && newData.hasChildren(['from', 'fromEmail', 'body', 'sentAt', 'kind']) && newData.child('to/0').exists() && newData.getPriority() === null && $uid.matches(/^[0-9A-Za-z]{1,128}$/) && (root.child('contacts').child($uid).child(auth.uid).val() === true || newData.child('kind').val() === 'invite')))",
+          ".write": "auth !== null && auth.token.email_verified === true && ((auth.uid === $uid && !newData.exists()) || (!data.exists() && newData.hasChildren(['from', 'fromEmail', 'body', 'sentAt', 'kind']) && newData.child('to/0').exists() && newData.getPriority() === null && $uid.matches(/^[0-9A-Za-z]{1,128}$/) && (($messageId.matches(/^-[0-9A-Za-z_-]{19}$/) && root.child('contacts').child($uid).child(auth.uid).val() === true) || ($messageId === auth.uid && newData.child('kind').val() === 'invite'))))",
           "from": {
             ".validate": "newData.val() === auth.uid && newData.getPriority() === null"
           },
@@ -59,7 +59,7 @@
       "$uid": {
         ".read": "auth !== null && auth.token.email_verified === true && auth.uid === $uid",
         "$messageId": {
-          ".write": "auth !== null && auth.token.email_verified === true && auth.uid === $uid && (!newData.exists() || (!data.exists() && $messageId.matches(/^-[0-9A-Za-z_-]{19}$/) && newData.hasChildren(['from', 'fromEmail', 'body', 'sentAt', 'kind']) && newData.child('to/0').exists() && newData.getPriority() === null))",
+          ".write": "auth !== null && auth.token.email_verified === true && auth.uid === $uid && (!newData.exists() || (!data.exists() && newData.hasChildren(['from', 'fromEmail', 'body', 'sentAt', 'kind']) && newData.child('to/0').exists() && newData.getPriority() === null && $messageId.matches(/^-[0-9A-Za-z_-]{19}$/)))",
           "from": {
             ".validate": "newData.val() === auth.uid && newData.getPriority() === null"
           },

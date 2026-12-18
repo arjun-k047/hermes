@@ -26,6 +26,7 @@ mod config;
 mod console;
 mod contacts;
 mod firebase;
+mod history;
 mod invite;
 mod message;
 #[cfg(test)]
@@ -50,6 +51,9 @@ use crate::cli::{Cli, Command};
 use crate::config::Settings;
 use crate::message::OutgoingMessage;
 use crate::style::Style;
+
+/// Messages from the history shown when the chat window opens.
+const EARLIER_SHOWN: usize = 20;
 
 fn main() {
     let cli = Cli::parse();
@@ -604,8 +608,9 @@ fn delete_account(account: &str, yes: bool, settings: &mut Settings, path: Optio
     };
     if !yes {
         println!(
-            "This deletes the Hermes account of {account}: its stored messages, the friends it accepted and the \
-             account itself. Messages it sent stay with the people who received them."
+            "This deletes the Hermes account of {account}: its messages on Firebase, the friends it accepted and the \
+             account itself. Messages it sent stay with the people who received them, and the history on this \
+             computer stays here."
         );
         print!("Type {account} to confirm: ");
         std::io::stdout().flush()?;
@@ -632,6 +637,9 @@ fn delete_account(account: &str, yes: bool, settings: &mut Settings, path: Optio
     let promoted = settings.forget_account(account);
     save(settings, path)?;
     println!("Deleted the Hermes account of {account} and its sign-in on this computer.");
+    if let Some(path) = path {
+        println!("The messages already on this computer are kept, in {}.", path.with_file_name(history::HISTORY_FILE).display());
+    }
     match promoted {
         Some(other) => println!("{other} is now your default account."),
         None if settings.account.is_none() => {
@@ -747,6 +755,9 @@ async fn watch(
     old_all_flag: bool,
 ) -> Result<()> {
     let carrier = Carrier::open(account, settings)?;
+    // First, while friends' invitations are still there to be read: accepting
+    // them below answers those.
+    carrier.collect().await;
     // Friends who joined Hermes on Firebase after being saved are accepted
     // there now, so their messages are let in.
     if let Err(error) = carrier.sync_contacts(settings).await {
@@ -775,6 +786,19 @@ async fn watch(
     if interactive {
         console.line(&style.muted("Type `<nickname> <message>` to send; /help lists the commands."));
     }
+    let window = Window {
+        carrier: &carrier,
+        account,
+        settings: &settings,
+        requests: &requests,
+        shown_names: &shown_names,
+        reply_to: &reply_to,
+        path,
+        console: &console,
+        style,
+    };
+    let (position, earlier) = earlier(&window, interactive)?;
+    earlier.iter().for_each(|line| console.line(line));
     // Each route (Firebase, Gmail) reports its own first connection.
     let mut connected: Vec<String> = Vec::new();
     let mut on_event = |event: watch::WatchEvent<'_>| match event {
@@ -790,10 +814,7 @@ async fn watch(
         watch::WatchEvent::Message(message) => {
             let settings = settings.borrow();
             if watch::should_show(message, &settings, account) {
-                if let Some(name) = &message.from_name {
-                    shown_names.borrow_mut().record(&view::clean_name(name), &message.from);
-                }
-                *reply_to.borrow_mut() = Some(watch::reply_target(message, &settings, account));
+                window.remember(message, &settings);
                 let line = view::inbox_line_styled(message, &settings, account, style);
                 console.line(&watch::notification(&line, bell));
             } else if let Some(request) =
@@ -822,19 +843,8 @@ async fn watch(
     // Rebuilt before every search, so a friend added with /add is searched for
     // (including their replies from a mail app) without reconnecting.
     let criteria = || watch::chat_criteria(&contacts::friend_addresses(&settings.borrow()));
-    let window = Window {
-        carrier: &carrier,
-        account,
-        settings: &settings,
-        requests: &requests,
-        shown_names: &shown_names,
-        reply_to: &reply_to,
-        path,
-        console: &console,
-        style,
-    };
     tokio::select! {
-        watched = carrier.watch(&criteria, &mut on_event) => watched?,
+        watched = carrier.watch(&criteria, position, &mut on_event) => watched?,
         chatted = chat_input(&window, &mut lines_rx), if interactive => chatted,
     }
     console.line(&style.muted("Stopped watching."));
@@ -856,6 +866,43 @@ struct Window<'a> {
     path: Option<&'a Path>,
     console: &'a console::Console,
     style: Style,
+}
+
+impl Window<'_> {
+    /// Notes the name and the people of a friend's message that is shown, for
+    /// answering by that name and with `/r`.
+    fn remember(&self, message: &message::ChatMessage, settings: &Settings) {
+        if let Some(name) = &message.from_name {
+            self.shown_names.borrow_mut().record(&view::clean_name(name), &message.from);
+        }
+        *self.reply_to.borrow_mut() = Some(watch::reply_target(message, settings, self.account));
+    }
+}
+
+/// The lines a window opens with, from the history: the latest messages and
+/// the chat requests that wait for an answer. Also returns where the history
+/// ended, so that watching goes on from there.
+fn earlier(window: &Window<'_>, interactive: bool) -> Result<(i64, Vec<String>)> {
+    let Window { account, style, .. } = *window;
+    let Some(cloud) = &window.carrier.cloud else { return Ok((0, Vec::new())) };
+    // The position is taken first: a message that arrives in between is then
+    // shown twice at worst, and never missed.
+    let position = cloud.position()?;
+    let settings = window.settings.borrow();
+    let mut lines = Vec::new();
+    for message in &cloud.recent(EARLIER_SHOWN)? {
+        if watch::shown_in_inbox(message, &settings, account) {
+            lines.push(view::inbox_line_styled(message, &settings, account, style));
+        }
+        if watch::should_show(message, &settings, account) {
+            window.remember(message, &settings);
+        }
+    }
+    for request in invite::pending_requests(&cloud.invitations(EARLIER_SHOWN)?, &settings, account) {
+        lines.push(invite::request_line(&request, interactive));
+        window.requests.borrow_mut().push(request);
+    }
+    Ok((position, lines))
 }
 
 /// Handles lines typed into the watch window until `/quit` or end of input.
@@ -1020,7 +1067,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::{
-        Removal, Window, chat_input, notice, outgoing_message, refuse_own_address, removal_summary, remove,
+        Removal, Window, chat_input, earlier, notice, outgoing_message, refuse_own_address, removal_summary, remove,
         save_acceptance, save_friend, save_group, save_ignored, send,
     };
     use crate::carrier::Carrier;
@@ -1303,6 +1350,51 @@ mod tests {
         });
         assert_eq!(Settings::load(&path).unwrap(), settings);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_window_opens_with_the_history_and_waiting_requests() {
+        run(async {
+            let stored = |from: &str, name: &str, body: &str, kind: &str, at: i64| {
+                serde_json::json!({ "from": from, "fromEmail": format!("{name}@example.com"), "fromName": name,
+                    "to": ["alice@example.com"], "body": body, "sentAt": at, "kind": kind })
+            };
+            let server = database(move |request| match (request.method.as_str(), request.path()) {
+                ("GET", "/inbox/u1.json") => Reply::ok(serde_json::json!({
+                    "-Na": stored("u2", "bob", "missed you", "chat", 1000),
+                    "-Nb": stored("u6", "mallory", "from a stranger", "chat", 2000),
+                    "u7": stored("u7", "erin", "hello", "invite", 3000),
+                })),
+                _ => Reply::ok("null"),
+            })
+            .await;
+            let carrier = Carrier { cloud: Some(cloud(&server)), gmail: None };
+            carrier.collect().await;
+            let mut friends = Settings::default();
+            friends.friends.insert("bob".into(), "bob@example.com".into());
+            let (settings, console) = (RefCell::new(friends), console::Console::plain());
+            let (requests, shown_names, reply_to) = (RefCell::default(), RefCell::default(), RefCell::default());
+            let window = Window {
+                carrier: &carrier,
+                account: "alice@example.com",
+                settings: &settings,
+                requests: &requests,
+                shown_names: &shown_names,
+                reply_to: &reply_to,
+                path: None,
+                console: &console,
+                style: Style::PLAIN,
+            };
+            let (position, lines) = earlier(&window, true).unwrap();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].ends_with("bob: missed you") && lines[1].contains("/accept erin@example.com"), "{lines:?}");
+            assert_eq!(position, 3, "all three are in the history, so none is news");
+            assert_eq!(reply_to.borrow().as_deref(), Some("bob@example.com"), "/r works at once");
+            assert_eq!(requests.borrow().len(), 1, "not announced a second time");
+
+            let only_mail = Carrier { cloud: None, gmail: None };
+            assert_eq!(earlier(&Window { carrier: &only_mail, ..window }, true).unwrap(), (0, vec![]));
+        });
     }
 
     #[test]

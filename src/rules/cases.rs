@@ -1,7 +1,8 @@
 //! What the security rules must allow and refuse.
 //!
 //! The people: `alice` and `bob` have accepted each other. `carol` has
-//! accepted nobody and nobody has accepted her, so she is a stranger.
+//! accepted nobody and nobody has accepted her, so she is a stranger. So is
+//! `erin`, whose invitation waits in `bob`'s inbox.
 
 use serde_json::{Value, json};
 
@@ -90,11 +91,12 @@ fn without(message: &Value, field: &str) -> Value {
 pub fn fixture() -> Database {
     let stored = with(&message("alice"), "sentAt", json!(NOW - 1000));
     let to_alice = with(&message("bob"), "sentAt", json!(NOW - 1000));
+    let waiting = with(&invitation("erin"), "sentAt", json!(NOW - 1000));
     Database::from_json(
         &json!({
             "emailToUid": { "alice@example,com": "alice", "bob@example,com": "bob" },
             "contacts": { "alice": { "bob": true }, "bob": { "alice": true, "dave": false } },
-            "inbox": { "bob": { OLD_ID: stored, ODD_ID: stored }, "alice": { OLD_ID: to_alice } },
+            "inbox": { "bob": { OLD_ID: stored, ODD_ID: stored, "erin": waiting }, "alice": { OLD_ID: to_alice } },
             "sent": { "alice": { OLD_ID: stored, ODD_ID: stored } },
         }),
         NOW,
@@ -329,6 +331,9 @@ fn changing_and_deleting(table: &mut Table) {
     table.write(false, "the sender replaces a message", user("alice"), &inbox, with(&message("alice"), "body", json!("edited")));
     table.write(false, "the sender turns a message into an invitation", user("alice"), &inbox, invitation("alice"));
     table.write(false, "a stranger replaces a message by an invitation", user("carol"), &inbox, invitation("carol"));
+    let delivered = vec![(inbox.clone(), Value::Null), (format!("inbox/bob/{ODD_ID}"), Value::Null)];
+    table.add(true, "the owner deletes delivered messages together", user("bob"), Op::Write(delivered.clone()));
+    table.add(false, "someone else deletes messages together", user("alice"), Op::Write(delivered));
     table.write(false, "the owner replaces a received message", user("bob"), &inbox, message("bob"));
     table.write(false, "the owner replaces a sent copy", user("alice"), &sent, message("alice"));
     for who in ["alice", "bob"] {
@@ -452,7 +457,8 @@ fn by_field(table: &mut Table) {
 
 /// Invitations, which any stranger may send, so they hold as little as possible.
 fn invitations(table: &mut Table) {
-    let inbox = format!("inbox/bob/{NEW_ID}");
+    // The place is named after the sender, so there is one for each.
+    let inbox = "inbox/bob/carol".to_owned();
     let invite = invitation("carol");
     table.write(true, "a stranger's invitation", user("carol"), &inbox, invite.clone());
     let sent = format!("sent/carol/{NEW_ID}");
@@ -462,11 +468,33 @@ fn invitations(table: &mut Table) {
     table.write(false, "an invitation without signing in", Value::Null, &inbox, invite.clone());
     table.write(false, "an invitation in someone else's name", user("carol"), &inbox, invitation("alice"));
     table.write(false, "an invitation with an ID that sorts last", user("carol"), "inbox/bob/zzzzzzzzzzzzzzzzzzzz", invite.clone());
-    table.write(false, "an invitation to an impossible uid", user("carol"), &format!("inbox/not a uid/{NEW_ID}"), invite.clone());
-    table.write(false, "an invitation to a uid one too long", user("carol"), &format!("inbox/{}/{NEW_ID}", "u".repeat(129)), invite.clone());
-    table.write(false, "an invitation to a uid with a mark at the end", user("carol"), &format!("inbox/bob-/{NEW_ID}"), invite.clone());
-    table.write(false, "an invitation to a uid with a mark at the start", user("carol"), &format!("inbox/-bob/{NEW_ID}"), invite.clone());
-    table.write(true, "an invitation to the longest uid", user("carol"), &format!("inbox/{}/{NEW_ID}", "u".repeat(128)), invite);
+    table.write(false, "an invitation to an impossible uid", user("carol"), "inbox/not a uid/carol", invite.clone());
+    table.write(false, "an invitation to a uid one too long", user("carol"), &format!("inbox/{}/carol", "u".repeat(129)), invite.clone());
+    table.write(false, "an invitation to a uid with a mark at the end", user("carol"), "inbox/bob-/carol", invite.clone());
+    table.write(false, "an invitation to a uid with a mark at the start", user("carol"), "inbox/-bob/carol", invite.clone());
+    table.write(true, "an invitation to the longest uid", user("carol"), &format!("inbox/{}/carol", "u".repeat(128)), invite.clone());
+
+    // One waits for each sender, so nobody can fill an inbox.
+    table.write(false, "a stranger's invitation under a message ID", user("carol"), &format!("inbox/bob/{NEW_ID}"), invite.clone());
+    table.write(false, "a stranger's invitation in another's place", user("carol"), "inbox/bob/alice", invite.clone());
+    table.write(false, "a stranger's invitation in a made-up place", user("carol"), "inbox/bob/carol2", invite.clone());
+    let both = vec![("inbox/bob/carol".to_owned(), invite.clone()), (format!("inbox/bob/{NEW_ID}"), invite.clone())];
+    table.add(false, "two invitations at once", user("carol"), Op::Write(both));
+    let erin = invitation("erin");
+    table.write(false, "a second invitation while one waits", user("erin"), "inbox/bob/erin", erin.clone());
+    table.write(false, "a waiting invitation changed by its sender", user("erin"), "inbox/bob/erin/body", json!("x"));
+    table.write(false, "a waiting invitation taken back by its sender", user("erin"), "inbox/bob/erin", Value::Null);
+    let again = vec![("inbox/bob/erin".to_owned(), Value::Null), ("inbox/bob/erin".to_owned(), erin)];
+    table.add(false, "a waiting invitation taken back and sent again", user("erin"), Op::Write(again));
+    table.write(true, "the owner deletes a waiting invitation", user("bob"), "inbox/bob/erin", Value::Null);
+    let accept = vec![("contacts/bob/erin".to_owned(), json!(true)), ("inbox/bob/erin".to_owned(), Value::Null)];
+    table.add(true, "the owner accepts and clears the invitation at once", user("bob"), Op::Write(accept));
+    let accept = vec![("contacts/bob/carol".to_owned(), json!(true)), ("inbox/bob/carol".to_owned(), Value::Null)];
+    table.add(true, "the owner accepts someone with no invitation waiting", user("bob"), Op::Write(accept));
+    table.write(false, "a chat message in the place of invitations", user("carol"), "inbox/bob/carol", message("carol"));
+    table.write(false, "a friend's chat message in the place of invitations", user("alice"), "inbox/bob/alice", message("alice"));
+    table.write(true, "a friend's invitation in its place", user("alice"), "inbox/bob/alice", invitation("alice"));
+    table.write(false, "a sent copy in the place of invitations", user("alice"), "sent/alice/alice", invitation("alice"));
 
     let own = invitation("alice");
     table.stored(true, "an invitation", own.clone());

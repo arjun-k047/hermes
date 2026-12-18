@@ -14,7 +14,7 @@ use crate::cloud::Cloud;
 use crate::config::{Settings, base_address};
 use crate::contacts;
 use crate::firebase;
-use crate::message::{ChatMessage, Kind, OutgoingMessage};
+use crate::message::{ChatMessage, OutgoingMessage};
 use crate::secrets;
 use crate::transport::{GmailTransport, Transport};
 use crate::watch::WatchEvent;
@@ -147,12 +147,23 @@ impl Carrier {
         }
     }
 
+    /// Brings the history on this computer up to date with Firebase. When that
+    /// fails, what is already in it can still be shown, so it is a warning.
+    pub async fn collect(&self) {
+        if let Some(cloud) = &self.cloud
+            && let Err(error) = cloud.collect().await
+        {
+            eprintln!("warning: could not collect new messages from Hermes: {error:#}");
+        }
+    }
+
     /// Up to `limit` of the newest chat messages from both routes, oldest
     /// first. `criteria` is the Gmail search (see [`crate::watch::chat_criteria`]).
     pub async fn recent(&self, limit: usize, criteria: &str) -> Result<Vec<ChatMessage>> {
         let mut messages = Vec::new();
         if let Some(cloud) = &self.cloud {
-            messages.extend(cloud.recent(limit).await?);
+            self.collect().await;
+            messages.extend(cloud.recent(limit)?);
         }
         if let Some(gmail) = &self.gmail {
             messages.extend(gmail.recent(limit, criteria).await?);
@@ -164,7 +175,8 @@ impl Carrier {
     pub async fn invitations(&self, limit: usize) -> Result<Vec<ChatMessage>> {
         let mut messages = Vec::new();
         if let Some(cloud) = &self.cloud {
-            messages.extend(cloud.recent(limit).await?.into_iter().filter(|message| message.kind == Kind::Invite));
+            self.collect().await;
+            messages.extend(cloud.invitations(limit)?);
         }
         if let Some(gmail) = &self.gmail {
             let criteria = format!("HEADER {} invite", crate::message::KIND_HEADER);
@@ -175,8 +187,9 @@ impl Carrier {
 
     /// Watches every route at once, reporting to `on_event`, until Ctrl+C or
     /// an error that retrying cannot fix. `criteria` is rebuilt before each
-    /// Gmail search, as in [`Transport::watch`].
-    pub async fn watch(&self, criteria: &dyn Fn() -> String, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
+    /// Gmail search, as in [`Transport::watch`]. `position` is where the
+    /// history ended when it was last shown ([`Cloud::position`]).
+    pub async fn watch(&self, criteria: &dyn Fn() -> String, position: i64, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
         // Both watchers run on this thread and call `on_event` without
         // awaiting inside it, so the borrows below never overlap.
         let shared = RefCell::new(on_event);
@@ -184,10 +197,10 @@ impl Carrier {
         let mut from_gmail = |event: WatchEvent<'_>| (shared.borrow_mut())(event);
         match (&self.cloud, &self.gmail) {
             (Some(cloud), Some(gmail)) => tokio::select! {
-                watched = cloud.watch(&mut from_cloud) => watched,
+                watched = cloud.watch(position, &mut from_cloud) => watched,
                 watched = gmail.watch(criteria, &mut from_gmail) => watched,
             },
-            (Some(cloud), None) => cloud.watch(&mut from_cloud).await,
+            (Some(cloud), None) => cloud.watch(position, &mut from_cloud).await,
             (None, Some(gmail)) => gmail.watch(criteria, &mut from_gmail).await,
             (None, None) => Ok(()),
         }
@@ -214,6 +227,7 @@ fn timestamp(message: &ChatMessage) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::Kind;
     use crate::cloud::tests::{cloud, database, outgoing, run};
     use crate::testing::{Reply, Request};
 
@@ -271,7 +285,7 @@ mod tests {
             assert_eq!((write.method.as_str(), write.path()), ("PATCH", "/.json"));
             let update: serde_json::Value = serde_json::from_str(&write.body).unwrap();
             let folders: Vec<&str> = update.as_object().unwrap().keys().map(|path| path.rsplit_once('/').unwrap().0).collect();
-            assert_eq!(folders, vec!["inbox/u2", "inbox/u3", "sent/u1"]);
+            assert_eq!(folders, vec!["inbox/u2", "inbox/u3"]);
             for message in update.as_object().unwrap().values() {
                 assert_eq!(message["from"], "u1", "the signed-in user, not the mail account");
                 assert_eq!(message["to"], serde_json::json!(["bob@example.com", "carol@example.com"]));
@@ -298,6 +312,28 @@ mod tests {
             let error = carrier.send(&to(&["bob@example.com"])).await.unwrap_err().to_string();
             assert!(error.contains("500") && !error.contains("not on Hermes"), "{error}");
             assert!(carrier.accept_contact("bob@example.com").await.is_err());
+        });
+    }
+
+    #[test]
+    fn without_a_connection_the_history_is_still_shown() {
+        run(async {
+            let online = std::sync::atomic::AtomicBool::new(true);
+            let server = database(move |request| {
+                if request.path() != "/inbox/u1.json" {
+                    return Reply::ok("null");
+                }
+                if !online.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Reply::Hangup;
+                }
+                Reply::ok(serde_json::json!({ "-Na": { "from": "u2", "fromEmail": "bob@example.com", "to": [], "body": "kept", "sentAt": 1, "kind": "chat" } }))
+            })
+            .await;
+            let carrier = Carrier { cloud: Some(cloud(&server)), gmail: None };
+            for _ in 0..2 {
+                let found = carrier.recent(20, "").await.unwrap();
+                assert_eq!(found.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(), vec!["kept"]);
+            }
         });
     }
 

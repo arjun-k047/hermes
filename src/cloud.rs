@@ -4,17 +4,21 @@
 //! verification email, token refresh). [`Cloud`] is a signed-in client of the
 //! Realtime Database: it keeps a fresh ID token, finds other users by
 //! address, records whom the user has accepted, sends messages into
-//! recipients' inboxes, reads recent messages and streams the user's inbox.
+//! recipients' inboxes, collects and streams the user's own inbox.
+//!
+//! The database only carries messages. Each one is first saved in the
+//! [`History`] on this computer and then deleted from the database, in that
+//! order, so that stopping in between at worst leaves it there to be
+//! collected again. What is shown always comes from the history.
 //! Request URLs, bodies and replies are built and read in [`crate::firebase`].
 //!
 //! Every request goes over HTTPS with the same rustls settings as the mail
 //! connections ([`crate::transport::tls_client_config`]); plain HTTP is
 //! refused by the client itself.
 
-use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,7 +32,8 @@ use crate::config::base_address;
 use crate::firebase::{
     self, AuthCall, AuthError, Envelope, FirebaseConfig, KeyQuery, SseParser, StreamChange, Tokens,
 };
-use crate::message::{ChatMessage, OutgoingMessage};
+use crate::history::{self, History};
+use crate::message::{ChatMessage, Kind, OutgoingMessage};
 use crate::secrets;
 use crate::watch::{Backoff, WatchEvent};
 
@@ -41,10 +46,8 @@ const STREAM_SILENCE: Duration = Duration::from_secs(90);
 const TOKEN_MARGIN: Duration = Duration::from_secs(120);
 /// Longest an ID token is taken to be valid, whatever the reply says.
 const LONGEST_TOKEN_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
-/// How far apart the clocks of two people may be, in milliseconds. A message
-/// ID starts with the time on its sender's clock, so it can sort before or
-/// after IDs made elsewhere at the same moment.
-const CLOCK_MARGIN: u64 = 24 * 60 * 60 * 1000;
+/// Messages collected, or deleted, with one request.
+const PAGE: usize = 200;
 /// Name shown for the Firebase inbox in the watch window.
 const STREAM_NAME: &str = "your Hermes inbox";
 
@@ -180,8 +183,9 @@ pub struct Cloud {
     /// The user's address without a plus tag, in lower case.
     account: String,
     token_entry: Entry,
-    // Locked only briefly, never across an `.await`.
+    // Both are locked only briefly, never across an `.await`.
     session: Mutex<Session>,
+    history: Mutex<History>,
 }
 
 impl Cloud {
@@ -192,6 +196,10 @@ impl Cloud {
         let Some(refresh_token) = secrets::load_optional(&token_entry)? else {
             return Ok(None);
         };
+        let Some(settings) = crate::config::config_path() else {
+            bail!("no user configuration folder found, so there is nowhere to keep messages");
+        };
+        let history = History::open(&settings.with_file_name(history::HISTORY_FILE))?;
         Ok(Some(Self {
             auth: Auth::new(config.clone())?,
             stream_http: http_client(true)?,
@@ -199,6 +207,7 @@ impl Cloud {
             account: base_address(account),
             token_entry,
             session: Mutex::new(Session { refresh_token, id_token: None, uid: None }),
+            history: Mutex::new(history),
         }))
     }
 
@@ -308,10 +317,18 @@ impl Cloud {
         Ok(found.as_str().filter(|uid| firebase::is_uid(uid)).map(str::to_owned))
     }
 
-    /// Records that the user accepts messages from `other_uid`.
+    /// Records that the user accepts messages from `other_uid`. That answers
+    /// an invitation from them, so one that waits is deleted with it.
     pub async fn accept_contact(&self, other_uid: &str) -> Result<()> {
-        let path = format!("contacts/{}/{other_uid}", self.uid().await?);
-        self.request(Method::PUT, &path, None, Some(&json!(true))).await.map(drop)
+        let uid = self.uid().await?;
+        let mut update = firebase::deletion("inbox", &uid, &[other_uid.to_owned()]);
+        update[format!("contacts/{uid}/{other_uid}")] = json!(true);
+        self.request(Method::PATCH, "", None, Some(&update)).await?;
+        self.history().forget_invitations(&self.account, other_uid)
+    }
+
+    fn history(&self) -> MutexGuard<'_, History> {
+        self.history.lock().expect("history lock")
     }
 
     /// Withdraws [`Cloud::accept_contact`] for `address`, so the rules stop
@@ -350,8 +367,8 @@ impl Cloud {
         }
     }
 
-    /// Delivers `message` into the inboxes of `recipient_uids` and the
-    /// user's sent folder, in one update.
+    /// Delivers `message` into the inboxes of `recipient_uids` in one update,
+    /// and keeps a copy in the history.
     ///
     /// A message the rules would refuse for its length or its number of
     /// recipients is refused here, with the reason; the rules only say
@@ -365,14 +382,71 @@ impl Cloud {
         if message.to.len() > firebase::MAX_RECIPIENTS {
             bail!("{} recipients are too many; Hermes on Firebase takes at most {}", message.to.len(), firebase::MAX_RECIPIENTS);
         }
-        let update = firebase::fan_out(&self.envelope(message, self.uid().await?), &new_push_id(), recipient_uids);
-        self.request(Method::PATCH, "", None, Some(&update)).await.map(drop)
+        let uid = self.uid().await?;
+        let mut envelope = self.envelope(message, uid.clone());
+        let id = new_push_id();
+        let update = firebase::fan_out(&envelope, &id, recipient_uids);
+        let written = match self.request(Method::PATCH, "", None, Some(&update)).await {
+            // The rules give no reason, and this is the usual one.
+            Err(error) if message.kind == Kind::Invite && error.to_string().contains("Permission denied") => {
+                return Err(error.context(
+                    "the invitation was not accepted; one from you is probably still waiting for their answer",
+                ));
+            }
+            written => written?,
+        };
+        // The reply repeats what was written, with the server's time.
+        let time = written.as_object().and_then(|written| written.values().next()?["sentAt"].as_i64());
+        envelope.sent_at = time.unwrap_or(now_millis() as i64);
+        if let Err(error) = self.history().save(&self.account, &uid, &[(id, envelope)]) {
+            // Reported as an error, it would be sent again.
+            eprintln!("warning: the message was sent, but your copy of it could not be saved: {error:#}");
+        }
+        Ok(())
+    }
+
+    /// Moves everything that waits in the database into the history: received
+    /// messages, and sent copies that versions before 0.6 left there. Waiting
+    /// invitations are copied and stay until they are answered, which keeps
+    /// their senders from sending more.
+    pub async fn collect(&self) -> Result<()> {
+        let uid = self.uid().await?;
+        for folder in ["sent", "inbox"] {
+            let mut start: Option<String> = None;
+            loop {
+                let query = KeyQuery { start_at: start.clone(), limit_to_first: Some(PAGE) };
+                let found = self.request(Method::GET, &format!("{folder}/{uid}"), Some(&query), None).await?;
+                let keys = found.as_object();
+                let count = keys.map_or(0, |page| page.len());
+                let last = keys.and_then(|page| page.keys().max().cloned());
+                let messages = firebase::messages(found);
+                self.history().save(&self.account, &uid, &messages)?;
+                self.delete_saved(folder, &uid, &messages).await?;
+                // What stays there, such as waiting invitations, is passed over.
+                if count < PAGE || last <= start {
+                    break;
+                }
+                start = last;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes `messages`, which are in the history, from the database.
+    async fn delete_saved(&self, folder: &str, uid: &str, messages: &[(String, Envelope)]) -> Result<()> {
+        let delivered = messages.iter().filter(|(id, envelope)| !history::is_waiting(id, envelope));
+        let ids: Vec<String> = delivered.map(|(id, _)| id.clone()).collect();
+        for ids in ids.chunks(PAGE) {
+            self.request(Method::PATCH, "", None, Some(&firebase::deletion(folder, uid, ids))).await?;
+        }
+        Ok(())
     }
 
     /// Deletes everything the user stored in the database: every message in
     /// their inbox and sent folder (one by one, as the rules allow), whom they
     /// accepted, and the entry that lets others find them. Messages they sent
-    /// stay in their recipients' inboxes. Returns how many messages were deleted.
+    /// stay with their recipients, and the history on this computer stays.
+    /// Returns how many messages were deleted.
     pub async fn delete_data(&self) -> Result<usize> {
         let uid = self.uid().await?;
         let mut deleted = 0;
@@ -400,45 +474,36 @@ impl Cloud {
         &self.auth
     }
 
-    /// Returns up to `limit` of the newest received and sent messages, oldest first.
-    ///
-    /// IDs that claim to be from later than tomorrow are left out: the sender
-    /// picks the ID, and such ones would take the places of the newest messages.
-    pub async fn recent(&self, limit: usize) -> Result<Vec<ChatMessage>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let end = firebase::push_id(now_millis() + CLOCK_MARGIN, [63; 12]);
-        let query = KeyQuery { start_at: None, end_at: Some(end), limit_to_last: Some(limit) };
-        let mut entries: Vec<(String, Envelope)> = Vec::new();
-        let uid = self.uid().await?;
-        for folder in ["inbox", "sent"] {
-            let found = self.request(Method::GET, &format!("{folder}/{uid}"), Some(&query), None).await?;
-            if let Value::Object(map) = found {
-                entries.extend(map.into_iter().filter_map(|(id, entry)| Some((id, serde_json::from_value(entry).ok()?))));
-            }
-        }
-        // The server sets the time, so it orders both folders better than IDs.
-        entries.sort_by(|(a, first), (b, second)| (first.sent_at, a).cmp(&(second.sent_at, b)));
-        let skip = entries.len().saturating_sub(limit);
-        Ok(entries.into_iter().skip(skip).map(|(id, envelope)| envelope.to_chat_message(&id)).collect())
+    /// Up to `limit` of the newest messages in the history, oldest first.
+    /// [`Cloud::collect`] first brings it up to date.
+    pub fn recent(&self, limit: usize) -> Result<Vec<ChatMessage>> {
+        self.history().recent(&self.account, limit)
     }
 
-    /// Reports new messages in the user's inbox to `on_event` as they
-    /// arrive, reconnecting after dropped connections, until Ctrl+C.
+    /// Up to `limit` of the newest invitations in the history, oldest first.
+    pub fn invitations(&self, limit: usize) -> Result<Vec<ChatMessage>> {
+        self.history().invitations(&self.account, limit)
+    }
+
+    /// Where the history ends now, for [`Cloud::watch`].
+    pub fn position(&self) -> Result<i64> {
+        self.history().last_number()
+    }
+
+    /// Reports messages added to the history after `position` to `on_event`,
+    /// from the user's inbox as they arrive there, reconnecting after dropped
+    /// connections, until Ctrl+C.
     ///
-    /// What is already there on the first connection is not reported; after a
-    /// reconnect, messages that arrived meanwhile are.
-    /// Returns an error only when the sign-in is no longer valid.
-    pub async fn watch(&self, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
+    /// Messages that another Hermes on this computer collected are reported
+    /// too. Returns an error only when the sign-in is no longer valid.
+    pub async fn watch(&self, mut position: i64, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
         let mut backoff = Backoff::new();
-        let mut seen = Seen::new(now_millis());
         loop {
             let ended = tokio::select! {
                 _ = &mut ctrl_c => return Ok(()),
-                ended = self.stream_once(&mut seen, &mut backoff, on_event) => ended,
+                ended = self.stream_once(&mut position, &mut backoff, on_event) => ended,
             };
             let error = match ended {
                 // The ID token expired: reconnect at once with a new one.
@@ -460,22 +525,19 @@ impl Cloud {
     /// Streams the inbox until the connection fails (an error) or the ID
     /// token is revoked (`Ok`).
     ///
-    /// Reads every message whose ID is at most a day older than the last sign
-    /// of life of the stream, and tells new ones by their ID being new, not by
-    /// its order: the ID is the sender's choice, and their clock may be slow.
+    /// The first update lists what waits in the inbox. Every message is saved,
+    /// shown if it is new to the history, and then deleted from the database.
     async fn stream_once(
         &self,
-        seen: &mut Seen,
+        position: &mut i64,
         backoff: &mut Backoff,
         on_event: &mut dyn FnMut(WatchEvent<'_>),
     ) -> Result<()> {
         let token = self.id_token().await?;
         let uid = self.uid().await?;
-        let query = KeyQuery { start_at: Some(seen.start()), ..KeyQuery::default() };
-        let url = self.config.query_url(&format!("inbox/{uid}"), &token, &query);
         let mut response = self
             .stream_http
-            .get(url)
+            .get(self.config.data_url(&format!("inbox/{uid}"), &token))
             .header(ACCEPT, "text/event-stream")
             .send()
             .await
@@ -497,25 +559,23 @@ impl Cloud {
         while let Some(chunk) = response.chunk().await.map_err(without_url).context("the Hermes inbox stream failed")? {
             pending.extend_from_slice(&chunk);
             for event in parser.feed(&take_utf8(&mut pending)) {
-                let change = firebase::stream_change(&event)?;
-                let is_update = matches!(event.event.as_str(), "put" | "patch");
-                seen.last_alive = now_millis();
-                match change {
-                    StreamChange::Messages(messages) => {
-                        for (id, envelope) in seen.new_ones(messages) {
-                            on_event(WatchEvent::Message(&envelope.to_chat_message(&id)));
-                        }
-                    }
-                    StreamChange::KeepAlive | StreamChange::Ignored => {}
+                let messages = match firebase::stream_change(&event)? {
+                    StreamChange::Messages(messages) => messages,
+                    StreamChange::KeepAlive | StreamChange::Ignored => Vec::new(),
                     StreamChange::AuthRevoked => {
                         self.forget_id_token();
                         return Ok(());
                     }
                     StreamChange::Cancelled => bail!("Firebase stopped the inbox stream: reading it is no longer allowed"),
-                }
-                if is_update {
-                    seen.started = true;
-                }
+                };
+                self.history().save(&self.account, &uid, &messages)?;
+                // Also after a keep-alive: another Hermes may have added some.
+                let (new, next) = self.history().received_after(&self.account, *position)?;
+                *position = next;
+                new.iter().for_each(|message| on_event(WatchEvent::Message(message)));
+                // They are safe here. What could not be deleted now is listed,
+                // and deleted, when the stream is opened again.
+                let _ = self.delete_saved("inbox", &uid, &messages).await;
             }
         }
         bail!("Firebase closed the inbox stream")
@@ -535,34 +595,6 @@ fn take_utf8(pending: &mut Vec<u8>) -> String {
     let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
     pending.drain(..valid);
     text
-}
-
-/// What the watch has already seen of the inbox, kept across reconnects.
-struct Seen {
-    ids: HashSet<String>,
-    /// Whether the first update, which lists what is already there, has come.
-    started: bool,
-    /// When the stream last sent anything, in milliseconds since 1970.
-    last_alive: u64,
-}
-
-impl Seen {
-    fn new(now: u64) -> Self {
-        Self { ids: HashSet::new(), started: false, last_alive: now }
-    }
-
-    /// The first message ID to ask for when connecting.
-    fn start(&self) -> String {
-        firebase::push_id(self.last_alive.saturating_sub(CLOCK_MARGIN), [0; 12])
-    }
-
-    /// Records `messages` as seen and returns those to report, oldest first:
-    /// the ones not seen before, or none while the first update is read.
-    fn new_ones(&mut self, mut messages: Vec<(String, Envelope)>) -> Vec<(String, Envelope)> {
-        messages.retain(|(id, _)| self.ids.insert(id.clone()) && self.started);
-        messages.sort_by(|(a, _), (b, _)| a.cmp(b));
-        messages
-    }
 }
 
 /// The start of `text` that fits in `limit` UTF-16 units, the way the rules
@@ -623,52 +655,248 @@ pub(crate) mod tests {
         }
     }
 
-    fn ids(messages: &[(String, Envelope)]) -> Vec<&str> {
-        messages.iter().map(|(id, _)| id.as_str()).collect()
+    /// The IDs the server was asked to delete, in order.
+    fn deleted(server: &FakeFirebase) -> Vec<String> {
+        let updates = server.database_requests().into_iter().filter(|request| request.method == "PATCH");
+        updates
+            .flat_map(|request| serde_json::from_str::<Value>(&request.body).unwrap().as_object().unwrap().clone())
+            .filter(|(_, value)| value.is_null())
+            .map(|(path, _)| path)
+            .collect()
     }
 
-    #[test]
-    fn only_messages_not_seen_before_are_new() {
-        let mut seen = Seen::new(0);
-        let there = vec![("-Nb".into(), envelope("b")), ("-Nd".into(), envelope("d"))];
-        assert!(seen.new_ones(there.clone()).is_empty(), "the first update is what was already there");
-        seen.started = true;
-        let mut more = there;
-        more.extend([("-Ne".into(), envelope("e")), ("-Nc".into(), envelope("c"))]);
-        assert_eq!(ids(&seen.new_ones(more.clone())), vec!["-Nc", "-Ne"], "in any order, shown oldest first");
-        assert!(seen.new_ones(more).is_empty(), "the same messages twice");
+    fn shown(messages: Vec<ChatMessage>) -> Vec<String> {
+        messages.into_iter().map(|message| message.body).collect()
+    }
+
+    fn at(body: &str, sent_at: i64) -> Envelope {
+        Envelope { sent_at, ..envelope(body) }
+    }
+
+    /// An invitation waiting under the user ID of `sender`.
+    fn waiting(sender: &str) -> Envelope {
+        Envelope { from: sender.into(), kind: "invite".into(), ..at("invite", 1) }
+    }
+
+    /// Answers a read of `folder` with `entries`, and everything else with null.
+    async fn holding(folder: &'static str, entries: Value) -> FakeFirebase {
+        database(move |request| {
+            let asked = request.method == "GET" && request.path() == format!("/{folder}/u1.json");
+            Reply::ok(if asked { &entries } else { &Value::Null })
+        })
+        .await
     }
 
     #[test]
     fn a_reconnect_shows_what_was_missed_once() {
         run(async {
             let connections = AtomicUsize::new(0);
-            let first = json!({ id_at(-3): envelope("before") });
-            let mut both = first.clone();
-            both[id_at(-2)] = json!(envelope("missed"));
-            let server = database(move |_| {
-                let (first, later) = (first.clone(), both.clone());
+            let first = json!({ "-Na": at("while away", 1) });
+            let both = json!({ "-Na": at("while away", 1), "-Nb": at("missed", 2) });
+            let server = database(move |request| {
+                if request.method != "GET" || request.path() != "/inbox/u1.json" {
+                    return Reply::ok("null");
+                }
                 match connections.fetch_add(1, Ordering::SeqCst) {
-                    0 => Reply::ok(put("/", first)),
-                    1 => Reply::ok(put("/", later.clone()) + &put("/", later)),
-                    _ => Reply::ok(put("/", later) + "event: auth_revoked\ndata: expired\n\n"),
+                    0 => Reply::ok(put("/", first.clone())),
+                    1 => Reply::ok(put("/", both.clone()) + &put("/", both.clone())),
+                    _ => Reply::ok(put("/", both.clone()) + "event: auth_revoked\ndata: expired\n\n"),
                 }
             })
             .await;
             let cloud = cloud(&server);
-            let (mut seen, mut backoff, mut shown) = (Seen::new(now_millis()), Backoff::new(), Vec::new());
+            let (mut position, mut backoff, mut seen) = (0, Backoff::new(), Vec::new());
             let mut on_event = |event: WatchEvent<'_>| {
                 if let WatchEvent::Message(message) = event {
-                    shown.push(message.body.clone());
+                    seen.push(message.body.clone());
                 }
             };
-            assert!(cloud.stream_once(&mut seen, &mut backoff, &mut on_event).await.is_err(), "the stream ended");
-            assert!(cloud.stream_once(&mut seen, &mut backoff, &mut on_event).await.is_err());
-            assert!(cloud.stream_once(&mut seen, &mut backoff, &mut on_event).await.is_ok(), "reconnects at once");
-            assert_eq!(shown, vec!["missed"]);
-            assert_eq!(server.requests().iter().filter(|request| request.is_refresh()).count(), 1);
-            cloud.uid_for("bob@example.com").await.unwrap_err();
-            assert_eq!(server.requests().iter().filter(|request| request.is_refresh()).count(), 2, "the token was dropped");
+            assert!(cloud.stream_once(&mut position, &mut backoff, &mut on_event).await.is_err(), "the stream ended");
+            assert!(cloud.stream_once(&mut position, &mut backoff, &mut on_event).await.is_err());
+            assert!(cloud.stream_once(&mut position, &mut backoff, &mut on_event).await.is_ok(), "reconnects at once");
+            assert_eq!(seen, vec!["while away", "missed"]);
+            let refreshes = || server.requests().iter().filter(|request| request.is_refresh()).count();
+            assert_eq!(refreshes(), 1);
+            cloud.uid_for("bob@example.com").await.unwrap();
+            assert_eq!(refreshes(), 2, "the revoked token was dropped");
+            assert!(deleted(&server).starts_with(&["inbox/u1/-Na".into(), "inbox/u1/-Na".into(), "inbox/u1/-Nb".into()]));
+        });
+    }
+
+    #[test]
+    fn collected_messages_are_kept_here_and_deleted_there() {
+        run(async {
+            let entries = json!({ "-Nb": at("second", 2), "-Na": at("first", 1), "zz?odd id": at("third", 3) });
+            let server = holding("inbox", entries).await;
+            let cloud = cloud(&server);
+            cloud.collect().await.unwrap();
+            assert_eq!(shown(cloud.recent(20).unwrap()), vec!["first", "second", "third"]);
+            assert_eq!(deleted(&server), vec!["inbox/u1/-Na", "inbox/u1/-Nb", "inbox/u1/zz?odd id"]);
+        });
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_saved_is_never_deleted() {
+        run(async {
+            let server = holding("inbox", json!({ "-Na": at("precious", 1) })).await;
+            let path = std::env::temp_dir().join(format!("hermes-test-full-{}", now_millis())).join("history.db");
+            let mut full = cloud(&server);
+            full.history = Mutex::new(History::open(&path).unwrap());
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other
+                .execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+                .unwrap();
+            let error = format!("{:#}", full.collect().await.unwrap_err());
+            assert!(error.contains("disk full"), "{error}");
+            let stream = database(|request| {
+                Reply::ok(if request.method == "GET" { put("/-Na", json!(at("precious", 1))) } else { "null".into() })
+            })
+            .await;
+            let streaming = Cloud { history: Mutex::new(History::open(&path).unwrap()), ..cloud(&stream) };
+            let mut messages = 0;
+            let mut on_event = |event: WatchEvent<'_>| messages += usize::from(matches!(event, WatchEvent::Message(_)));
+            assert!(streaming.stream_once(&mut 0, &mut Backoff::new(), &mut on_event).await.is_err());
+            assert_eq!(messages, 0);
+            assert!(deleted(&server).is_empty() && deleted(&stream).is_empty());
+            drop((full, streaming, other));
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        });
+    }
+
+    #[test]
+    fn stopping_between_saving_and_deleting_loses_and_doubles_nothing() {
+        run(async {
+            let attempts = AtomicUsize::new(0);
+            let server = database(move |request| match (request.method.as_str(), request.path()) {
+                ("GET", "/inbox/u1.json") => Reply::ok(json!({ "-Na": at("hello", 1) })),
+                ("PATCH", _) if attempts.fetch_add(1, Ordering::SeqCst) == 0 => Reply::Hangup,
+                _ => Reply::ok("null"),
+            })
+            .await;
+            let cloud = cloud(&server);
+            assert!(cloud.collect().await.is_err());
+            assert_eq!(shown(cloud.recent(20).unwrap()), vec!["hello"], "already safe");
+            cloud.collect().await.unwrap();
+            assert_eq!(shown(cloud.recent(20).unwrap()), vec!["hello"], "and there once");
+            assert_eq!(deleted(&server), vec!["inbox/u1/-Na", "inbox/u1/-Na"], "the second time it worked");
+        });
+    }
+
+    #[test]
+    fn waiting_invitations_and_unreadable_entries_stay_there() {
+        run(async {
+            let entries = json!({
+                "u7": waiting("u7"), "-Nold": waiting("u8"), "u9": at("a chat in an odd place", 2),
+                "-Nbad": { "body": 7 }, "-Ntext": "text",
+            });
+            let server = holding("inbox", entries).await;
+            let cloud = cloud(&server);
+            cloud.collect().await.unwrap();
+            cloud.collect().await.unwrap();
+            assert_eq!(cloud.invitations(20).unwrap().len(), 2, "each is listed once");
+            let mut gone = deleted(&server);
+            gone.sort();
+            gone.dedup();
+            assert_eq!(gone, vec!["inbox/u1/-Nold", "inbox/u1/u9"]);
+        });
+    }
+
+    #[test]
+    fn copies_older_versions_left_in_the_sent_folder_are_moved_here() {
+        run(async {
+            let mine = Envelope { from: "u1".into(), from_email: "alice@example.com".into(), ..at("mine", 5) };
+            let server = holding("sent", json!({ "-Na": mine })).await;
+            let cloud = cloud(&server);
+            cloud.collect().await.unwrap();
+            assert_eq!(shown(cloud.recent(20).unwrap()), vec!["mine"]);
+            assert_eq!(deleted(&server), vec!["sent/u1/-Na"]);
+            assert!(cloud.history().received_after("alice@example.com", 0).unwrap().0.is_empty(), "not news to a window");
+        });
+    }
+
+    #[test]
+    fn a_sent_message_is_kept_here_with_the_servers_time() {
+        run(async {
+            let server = database(|request| {
+                let mut written: Value = serde_json::from_str(&request.body).unwrap();
+                for message in written.as_object_mut().unwrap().values_mut() {
+                    message["sentAt"] = json!(1_797_500_000_000_i64);
+                }
+                Reply::ok(written)
+            })
+            .await;
+            let cloud = cloud(&server);
+            cloud.send(&outgoing("hi"), &["u2".into(), "u3".into()]).await.unwrap();
+            let mut invite = outgoing("first");
+            invite.kind = Kind::Invite;
+            cloud.send(&invite, &["u4".into()]).await.unwrap();
+            cloud.send(&invite, &["u5".into()]).await.unwrap();
+            let kept = cloud.recent(20).unwrap();
+            assert_eq!(kept.len(), 3, "one for each message, also for two invitations");
+            assert!(kept.iter().all(|message| message.date.as_deref() == Some("2026-12-17T09:33:20Z")));
+            assert!(cloud.history().received_after("alice@example.com", 0).unwrap().0.is_empty());
+            let writes: Vec<Value> =
+                server.database_requests().iter().map(|request| serde_json::from_str(&request.body).unwrap()).collect();
+            let paths: Vec<&String> = writes[0].as_object().unwrap().keys().collect();
+            assert!(paths[0].starts_with("inbox/u2/-") && paths[1].starts_with("inbox/u3/-"), "{paths:?}");
+            assert_eq!(writes[0].as_object().unwrap().len(), 2, "no copy for the sender there");
+            assert!(writes[1].get("inbox/u4/u1").is_some(), "an invitation goes under the sender's user ID");
+        });
+    }
+
+    #[test]
+    fn a_refused_message_is_not_kept_as_sent() {
+        run(async {
+            let server = database(|_| Reply::Full(401, r#"{"error":"Permission denied"}"#.into())).await;
+            let cloud = cloud(&server);
+            let error = format!("{:#}", cloud.send(&outgoing("hi"), &["u2".into()]).await.unwrap_err());
+            assert!(!error.contains("waiting"), "{error}");
+            let mut invite = outgoing("hi");
+            invite.kind = Kind::Invite;
+            let error = format!("{:#}", cloud.send(&invite, &["u2".into()]).await.unwrap_err());
+            assert!(error.contains("still waiting for their answer") && error.contains("Permission denied"), "{error}");
+            assert!(cloud.recent(20).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn accepting_someone_clears_their_invitation_in_one_update() {
+        run(async {
+            let server = holding("inbox", json!({ "u7": waiting("u7"), "u8": waiting("u8") })).await;
+            let cloud = cloud(&server);
+            cloud.collect().await.unwrap();
+            cloud.accept_contact("u7").await.unwrap();
+            let last: Value = serde_json::from_str(&server.database_requests().pop().unwrap().body).unwrap();
+            assert_eq!(last, json!({ "contacts/u1/u7": true, "inbox/u1/u7": null }));
+            assert_eq!(cloud.invitations(20).unwrap().len(), 1, "the other one still waits");
+        });
+    }
+
+    #[test]
+    fn a_failed_acceptance_keeps_the_invitation() {
+        run(async {
+            let server = database(|request| match request.method.as_str() {
+                "GET" if request.path() == "/inbox/u1.json" => Reply::ok(json!({ "u7": waiting("u7") })),
+                "GET" => Reply::ok("null"),
+                _ => Reply::Full(503, String::new()),
+            })
+            .await;
+            let cloud = cloud(&server);
+            cloud.collect().await.unwrap();
+            assert!(cloud.accept_contact("u7").await.is_err());
+            assert_eq!(cloud.invitations(20).unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn what_another_hermes_collected_is_shown_at_the_next_sign_of_life() {
+        run(async {
+            let server = database(|_| Reply::ok("event: put\ndata: {\"path\":\"/\",\"data\":null}\n\n")).await;
+            let cloud = cloud(&server);
+            cloud.history().save("alice@example.com", "u1", &[("-Na".into(), at("shown before", 1))]).unwrap();
+            let position = cloud.position().unwrap();
+            cloud.history().save("alice@example.com", "u1", &[("-Nb".into(), at("collected elsewhere", 2))]).unwrap();
+            assert_eq!(watched_from(&cloud, position).await, vec!["collected elsewhere"]);
         });
     }
 
@@ -681,7 +909,7 @@ pub(crate) mod tests {
                 ("", "closed"),
             ] {
                 let server = database(move |_| Reply::ok(stream)).await;
-                let ended = cloud(&server).stream_once(&mut Seen::new(0), &mut Backoff::new(), &mut |_| {}).await;
+                let ended = cloud(&server).stream_once(&mut 0, &mut Backoff::new(), &mut |_| {}).await;
                 let error = format!("{:#}", ended.unwrap_err());
                 assert!(error.contains(expected), "{error}");
             }
@@ -699,19 +927,6 @@ pub(crate) mod tests {
             let nobody = database(|_| Reply::ok("null")).await;
             assert!(!cloud(&nobody).revoke_contact("bob@example.com").await.unwrap());
             assert_eq!(nobody.database_requests().len(), 1, "nothing to delete");
-        });
-    }
-
-    #[test]
-    fn far_future_ids_do_not_crowd_out_recent_messages() {
-        run(async {
-            let server = database(|_| Reply::ok("null")).await;
-            cloud(&server).recent(20).await.unwrap();
-            for request in server.database_requests() {
-                let end = request.target.split("endAt=%22").nth(1).expect("an upper bound").split("%22").next().unwrap();
-                assert!(id_at(0).as_str() < end && end < id_at(3 * 24 * 60).as_str(), "{end}");
-                assert!(end < "zzzzzzzzzzzzzzzzzzzz", "{end}");
-            }
         });
     }
 
@@ -800,6 +1015,7 @@ pub(crate) mod tests {
             account: "alice@example.com".into(),
             token_entry: secrets::firebase_entry_for("alice@example.com").unwrap(),
             session: Mutex::new(Session { refresh_token: "RT".into(), id_token: None, uid: None }),
+            history: Mutex::new(History::in_memory()),
         }
     }
 
@@ -825,18 +1041,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// A push ID made `minutes` from now.
-    fn id_at(minutes: i64) -> String {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
-        firebase::push_id((now + minutes * 60_000) as u64, [7; 12])
-    }
-
     fn put(path: &str, data: Value) -> String {
         format!("event: put\ndata: {}\n\n", json!({ "path": path, "data": data }))
     }
 
     /// Watches until the stream ends and returns the texts shown.
     async fn watched(cloud: &Cloud) -> Vec<String> {
+        watched_from(cloud, 0).await
+    }
+
+    async fn watched_from(cloud: &Cloud, position: i64) -> Vec<String> {
         let mut bodies = Vec::new();
         let mut on_event = |event: WatchEvent<'_>| {
             if let WatchEvent::Message(message) = event {
@@ -844,7 +1058,7 @@ pub(crate) mod tests {
             }
         };
         // The stream ends at once; the watch then waits five seconds to reconnect.
-        let _ = tokio::time::timeout(Duration::from_secs(2), cloud.watch(&mut on_event)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cloud.watch(position, &mut on_event)).await;
         bodies
     }
 
@@ -860,7 +1074,7 @@ pub(crate) mod tests {
                     shown.push(error);
                 }
             };
-            let _ = tokio::time::timeout(Duration::from_secs(2), cloud.watch(&mut on_event)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), cloud.watch(0, &mut on_event)).await;
             let hangup = FakeFirebase::start(|_| Reply::Hangup).await;
             errors.push(auth(&hangup).sign_in("alice@example.com", "pw").await.unwrap_err());
             errors.push(auth(&hangup).refresh("SECRET-REFRESH").await.unwrap_err());
@@ -971,7 +1185,7 @@ pub(crate) mod tests {
                 let body = json!({ "error": { "code": 400, "message": code } }).to_string();
                 let server = FakeFirebase::start(move |_| Reply::Full(400, body.clone())).await;
                 let cloud = cloud(&server);
-                let ended = tokio::time::timeout(Duration::from_secs(2), cloud.watch(&mut |_| {})).await;
+                let ended = tokio::time::timeout(Duration::from_secs(2), cloud.watch(0, &mut |_| {})).await;
                 assert!(ended.expect("stops instead of retrying").is_err(), "{code}");
                 assert!(cloud.send(&outgoing("hi"), &["u2".into()]).await.is_err());
                 assert!(server.database_requests().is_empty(), "{code}");
@@ -1019,47 +1233,32 @@ pub(crate) mod tests {
         // Invitations are open to everyone, and the sender picks the ID. One
         // that sorts after every real ID must not hide what comes later.
         run(async {
-            let server = database(|_| {
-                let mut invite = envelope("invite");
+            let server = database(|request| {
+                if request.method != "GET" {
+                    return Reply::ok("null");
+                }
+                let mut invite = at("invite", i64::MAX);
                 invite.kind = "invite".into();
                 let there = put("/", json!({ "zzzzzzzzzzzzzzzzzzzz": invite }));
-                Reply::ok(there + &put(&format!("/{}", id_at(0)), json!(envelope("real"))))
+                Reply::ok(there + &put("/-Na", json!(at("real", 1))))
             })
             .await;
-            assert_eq!(watched(&cloud(&server)).await, vec!["real"]);
-            let query = &server.database_requests()[0].target;
-            assert!(!query.contains("limitToLast"), "with a limit, that ID pushes real ones out: {query}");
+            assert_eq!(watched(&cloud(&server)).await, vec!["invite", "real"]);
         });
     }
 
     #[test]
     fn a_message_from_a_slow_clock_is_shown() {
         run(async {
-            let server = database(|_| {
-                let there = put("/", json!({ id_at(0): envelope("already there") }));
-                Reply::ok(there + &put(&format!("/{}", id_at(-10)), json!(envelope("ten minutes slow"))))
-            })
-            .await;
-            assert_eq!(watched(&cloud(&server)).await, vec!["ten minutes slow"]);
-        });
-    }
-
-    #[test]
-    fn recent_messages_survive_bad_entries_and_empty_folders() {
-        run(async {
             let server = database(|request| {
-                if request.path().starts_with("/sent/") {
+                if request.method != "GET" {
                     return Reply::ok("null");
                 }
-                Reply::ok(json!({ "-Na": { "body": 7 }, "-Nb": envelope("good"), "-Nc": null, "-Nd": "text" }))
+                let there = put("/", json!({ "-Nz": at("already there", 2) }));
+                Reply::ok(there + &put("/-Na", json!(at("slow clock", 3))))
             })
             .await;
-            let cloud = cloud(&server);
-            let bodies: Vec<String> = cloud.recent(20).await.unwrap().into_iter().map(|message| message.body).collect();
-            assert_eq!(bodies, vec!["good"]);
-            let before = server.database_requests().len();
-            assert!(cloud.recent(0).await.unwrap().is_empty());
-            assert_eq!(server.database_requests().len(), before, "Firebase refuses a limit of 0, so it is not asked");
+            assert_eq!(watched(&cloud(&server)).await, vec!["already there", "slow clock"]);
         });
     }
 

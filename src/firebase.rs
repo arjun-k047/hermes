@@ -9,11 +9,13 @@
 //! - Messages go through the Realtime Database, which streams changes over
 //!   HTTPS as server-sent events, so a client needs no Firebase SDK. Each
 //!   message is written once into every recipient's inbox
-//!   (`/inbox/<uid>/<id>`) and once into the sender's `/sent/<uid>`, in one
-//!   multi-path update. Only the owner of an inbox can read it.
+//!   (`/inbox/<uid>/<id>`), in one multi-path update. Only the owner of an
+//!   inbox can read it, and deletes each message once it is in the history on
+//!   their computer ([`crate::history`]).
 //! - The security rules (`firebase/database.rules.json`) accept a message
 //!   into an inbox only from someone its owner has accepted, except
-//!   invitations, which become chat requests as with Gmail.
+//!   invitations, which become chat requests as with Gmail. An invitation is
+//!   stored under its sender's user ID, so each sender has one place for it.
 //!
 //! This module holds what needs no network: address keys, push IDs, request
 //! URLs and bodies, replies and errors of Firebase Authentication, the
@@ -22,7 +24,7 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::config::base_address;
 use crate::message::{ChatMessage, Kind};
@@ -133,17 +135,14 @@ impl FirebaseConfig {
     }
 
     /// Like [`FirebaseConfig::data_url`], for a location whose children are
-    /// ordered by key (push IDs sort by time) and limited by `query`.
+    /// ordered by key and limited by `query`.
     pub fn query_url(&self, path: &str, id_token: &str, query: &KeyQuery) -> String {
         let mut url = format!("{}&orderBy=%22%24key%22", self.data_url(path, id_token));
         if let Some(start) = &query.start_at {
             url.push_str(&format!("&startAt=%22{}%22", percent_encode(start)));
         }
-        if let Some(end) = &query.end_at {
-            url.push_str(&format!("&endAt=%22{}%22", percent_encode(end)));
-        }
-        if let Some(count) = query.limit_to_last {
-            url.push_str(&format!("&limitToLast={count}"));
+        if let Some(count) = query.limit_to_first {
+            url.push_str(&format!("&limitToFirst={count}"));
         }
         url
     }
@@ -154,10 +153,8 @@ impl FirebaseConfig {
 pub struct KeyQuery {
     /// Only children whose key is this one or later.
     pub start_at: Option<String>,
-    /// Only children whose key is this one or earlier.
-    pub end_at: Option<String>,
-    /// Only the last this many children.
-    pub limit_to_last: Option<usize>,
+    /// Only the first this many children.
+    pub limit_to_first: Option<usize>,
 }
 
 /// Returns the Firebase settings to use: values from the settings file, or
@@ -426,15 +423,24 @@ pub fn kind_name(kind: Kind) -> &'static str {
 }
 
 /// Builds the multi-path update that delivers `envelope` as `id` into each
-/// recipient's inbox and the sender's sent folder.
+/// recipient's inbox. An invitation goes under the sender's user ID instead,
+/// the one place the rules give each sender.
 pub fn fan_out(envelope: &Envelope, id: &str, recipient_uids: &[String]) -> Value {
+    let id = if envelope.kind == kind_name(Kind::Invite) { &envelope.from } else { id };
     let value = envelope.write_value();
-    let mut update = Map::new();
-    for uid in recipient_uids {
-        update.insert(format!("inbox/{uid}/{id}"), value.clone());
-    }
-    update.insert(format!("sent/{}/{id}", envelope.from), value);
-    Value::Object(update)
+    Value::Object(recipient_uids.iter().map(|uid| (format!("inbox/{uid}/{id}"), value.clone())).collect())
+}
+
+/// Builds the multi-path update that deletes `ids` from a folder of `uid`.
+pub fn deletion(folder: &str, uid: &str, ids: &[String]) -> Value {
+    Value::Object(ids.iter().map(|id| (format!("{folder}/{uid}/{id}"), Value::Null)).collect())
+}
+
+/// The messages in a folder or a page of one. Entries that do not read as a
+/// message are left out.
+pub fn messages(entries: Value) -> Vec<(String, Envelope)> {
+    let Value::Object(entries) = entries else { return Vec::new() };
+    entries.into_iter().filter_map(|(id, entry)| Some((id, serde_json::from_value(entry).ok()?))).collect()
 }
 
 /// One server-sent event.
@@ -514,25 +520,22 @@ pub fn stream_change(event: &SseEvent) -> Result<StreamChange> {
         data: Value,
     }
     let update: Update = serde_json::from_str(&event.data)?;
-    let mut messages: Vec<(String, Envelope)> = match (update.path.trim_matches('/'), update.data) {
+    let mut found: Vec<(String, Envelope)> = match (update.path.trim_matches('/'), update.data) {
         (_, Value::Null) => Vec::new(),
         // The whole inbox, or several messages at once: a map of ID to message.
-        ("", Value::Object(entries)) => entries
-            .into_iter()
-            .filter_map(|(id, entry)| Some((id, serde_json::from_value(entry).ok()?)))
-            .collect(),
+        ("", entries @ Value::Object(_)) => messages(entries),
         // One message at its own path. Deeper paths are changes to a field.
         (id, entry) if !id.contains('/') => {
             serde_json::from_value(entry).ok().map(|envelope| (id.to_owned(), envelope)).into_iter().collect()
         }
         _ => Vec::new(),
     };
-    if messages.is_empty() {
+    if found.is_empty() {
         return Ok(StreamChange::Ignored);
     }
     // Push IDs sort by creation time.
-    messages.sort_by(|(a, _), (b, _)| a.cmp(b));
-    Ok(StreamChange::Messages(messages))
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(StreamChange::Messages(found))
 }
 
 #[cfg(test)]
@@ -656,13 +659,25 @@ mod tests {
     }
 
     #[test]
-    fn fan_out_reaches_every_inbox_and_the_sent_folder() {
+    fn fan_out_reaches_every_inbox_and_nothing_else() {
         let update = fan_out(&envelope(), "-Nid", &["uid-bob".to_owned(), "uid-carol".to_owned()]);
         let paths: Vec<&str> = update.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(paths, vec!["inbox/uid-bob/-Nid", "inbox/uid-carol/-Nid", "sent/uid-alice/-Nid"]);
+        assert_eq!(paths, vec!["inbox/uid-bob/-Nid", "inbox/uid-carol/-Nid"]);
         for path in paths {
             assert_eq!(update[path], envelope().write_value(), "{path}");
         }
+        let invite = Envelope { kind: "invite".into(), ..envelope() };
+        let update = fan_out(&invite, "-Nid", &["uid-bob".to_owned()]);
+        assert_eq!(update, json!({ "inbox/uid-bob/uid-alice": invite.write_value() }), "one place for each sender");
+    }
+
+    #[test]
+    fn deletions_name_each_message_and_never_a_folder() {
+        assert_eq!(
+            deletion("inbox", "u1", &["-Na".into(), "odd ?id".into()]),
+            json!({ "inbox/u1/-Na": null, "inbox/u1/odd ?id": null })
+        );
+        assert_eq!(deletion("inbox", "u1", &[]), json!({}));
     }
 
     #[test]
@@ -719,14 +734,14 @@ mod tests {
     #[test]
     fn queries_order_by_key_and_encode_their_values() {
         let config = config();
-        let query = KeyQuery { start_at: Some("-Nab_c".into()), end_at: Some("-Nz".into()), limit_to_last: Some(20) };
+        let query = KeyQuery { start_at: Some("-Nab c".into()), limit_to_first: Some(20) };
         assert_eq!(
             config.query_url("inbox/u1", "T", &query),
             "https://hermes-chat-default-rtdb.asia-southeast1.firebasedatabase.app/inbox/u1.json?auth=T\
-             &orderBy=%22%24key%22&startAt=%22-Nab_c%22&endAt=%22-Nz%22&limitToLast=20"
+             &orderBy=%22%24key%22&startAt=%22-Nab%20c%22&limitToFirst=20"
         );
-        let last = KeyQuery { limit_to_last: Some(1), ..KeyQuery::default() };
-        assert!(config.query_url("inbox/u1", "T", &last).ends_with("orderBy=%22%24key%22&limitToLast=1"));
+        let first = KeyQuery { limit_to_first: Some(1), ..KeyQuery::default() };
+        assert!(config.query_url("inbox/u1", "T", &first).ends_with("orderBy=%22%24key%22&limitToFirst=1"));
         assert_eq!(percent_encode("a b\"/+"), "a%20b%22%2F%2B");
     }
 
