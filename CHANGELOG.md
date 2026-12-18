@@ -6,6 +6,41 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - not released yet
+
+The new rules take effect when they are published in the Firebase console.
+Versions 0.5.0 and 0.5.1 keep working with them.
+
+### Security
+
+- Stricter security rules (`firebase/database.rules.json`):
+  - A message ID must have the form Hermes gives it, and the time must be the
+    server's own.
+  - The recipient list must be 1 to 50 addresses. Before, it could also be a
+    single text of any size, which any stranger could put into an inbox.
+  - Every field is checked for its type, length and form, and nothing may carry
+    a Firebase priority, a hidden value that had no limit.
+  - An invitation, the one message a stranger may send, is limited to 1000
+    characters, one recipient and no group.
+  - Sent copies can no longer be changed, only deleted.
+  - Contacts can only be added as accepted, one at a time, under a possible
+    user ID.
+  - Reading your own inbox, sent folder and contacts needs a verified address.
+    Someone who opened an account for an address before its owner could read
+    them for up to an hour after the owner took the account over.
+  - Sender addresses must be plain ASCII without a comma. Two different
+    addresses could otherwise count as the same one.
+- The rules are tested by `cargo test`, with about 500 allowed, refused and
+  hostile cases. Another test changes the rules one part at a time and checks
+  that a case notices.
+
+### Fixed
+
+- A nickname with many emoji made every message fail with "Permission denied".
+  It is now shortened to what the rules accept.
+- A message to more than 50 people on Firebase, and setup with an address
+  outside plain ASCII, are refused with the reason.
+
 ## [0.5.1] - 2026-12-18
 
 Everyone on 0.5.0 should update.
