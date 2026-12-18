@@ -14,6 +14,7 @@ use crate::cloud::Cloud;
 use crate::config::{Settings, base_address};
 use crate::contacts;
 use crate::firebase;
+use crate::invite::{Request, pending_requests};
 use crate::message::{ChatMessage, OutgoingMessage};
 use crate::secrets;
 use crate::transport::{GmailTransport, Transport};
@@ -123,7 +124,7 @@ impl Carrier {
         let Some(cloud) = &self.cloud else { return Ok(false) };
         match cloud.uid_for(address).await? {
             Some(uid) => {
-                cloud.accept_contact(&uid).await?;
+                cloud.accept_contact(&uid, address).await?;
                 Ok(true)
             }
             None => Ok(false),
@@ -185,6 +186,14 @@ impl Carrier {
         Ok(newest(messages, limit))
     }
 
+    /// The chat requests among `found` that have not been answered.
+    pub fn requests_among(&self, found: &[ChatMessage], settings: &Settings, account: &str) -> Result<Vec<Request>> {
+        let answered = self.cloud.as_ref().map_or(Ok(Vec::new()), Cloud::answered)?;
+        let is_open = |message: &&ChatMessage| message.message_id.as_ref().is_none_or(|id| !answered.contains(id));
+        let open: Vec<ChatMessage> = found.iter().filter(is_open).cloned().collect();
+        Ok(pending_requests(&open, settings, account))
+    }
+
     /// Watches every route at once, reporting to `on_event`, until Ctrl+C or
     /// an error that retrying cannot fix. `criteria` is rebuilt before each
     /// Gmail search, as in [`Transport::watch`]. `position` is where the
@@ -229,7 +238,7 @@ mod tests {
     use super::*;
     use crate::message::Kind;
     use crate::cloud::tests::{cloud, database, outgoing, run};
-    use crate::testing::{Reply, Request};
+    use crate::testing::{self, Reply};
 
     fn at(date: Option<&str>, body: &str) -> ChatMessage {
         ChatMessage {
@@ -261,7 +270,7 @@ mod tests {
     }
 
     /// Answers address lookups: bob is `u2`, carol is `u3`, nobody else is known.
-    fn directory(request: &Request) -> Reply {
+    fn directory(request: &testing::Request) -> Reply {
         match request.path() {
             "/emailToUid/bob@example,com.json" => Reply::ok("\"u2\""),
             "/emailToUid/carol@example,com.json" => Reply::ok("\"u3\""),
@@ -334,6 +343,29 @@ mod tests {
                 let found = carrier.recent(20, "").await.unwrap();
                 assert_eq!(found.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(), vec!["kept"]);
             }
+        });
+    }
+
+    #[test]
+    fn an_answered_request_does_not_come_back_when_the_friend_is_removed() {
+        run(async {
+            let server = database(|request| {
+                let invite = serde_json::json!({ "from": "u2", "fromEmail": "bob@example.com", "to": [], "body": "hi", "sentAt": 1, "kind": "invite" });
+                match (request.method.as_str(), request.path()) {
+                    ("GET", "/inbox/u1.json") => Reply::ok(serde_json::json!({ "-Na": invite })),
+                    ("GET", "/emailToUid/bob@example,com.json") => Reply::ok("\"u2\""),
+                    _ => Reply::ok("null"),
+                }
+            })
+            .await;
+            let carrier = Carrier { cloud: Some(cloud(&server)), gmail: None };
+            let nobody = Settings::default();
+            let found = carrier.recent(20, "").await.unwrap();
+            assert_eq!(carrier.requests_among(&found, &nobody, "alice@example.com").unwrap().len(), 1);
+            carrier.accept_contact("bob@example.com").await.unwrap();
+            let found = carrier.recent(20, "").await.unwrap();
+            assert_eq!(found.len(), 1, "still in the history");
+            assert!(carrier.requests_among(&found, &nobody, "alice@example.com").unwrap().is_empty());
         });
     }
 

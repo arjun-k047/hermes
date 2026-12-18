@@ -708,8 +708,9 @@ async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Resul
 /// the recent mail are counted at the end.
 async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     let criteria = watch::chat_criteria(&contacts::friend_addresses(settings));
-    let found = Carrier::open(account, settings)?.recent(limit, &criteria).await?;
-    let pending = invite::pending_requests(&found, settings, account);
+    let carrier = Carrier::open(account, settings)?;
+    let found = carrier.recent(limit, &criteria).await?;
+    let pending = carrier.requests_among(&found, settings, account)?;
     let messages: Vec<_> = found
         .into_iter()
         .filter(|message| watch::shown_in_inbox(message, settings, account))

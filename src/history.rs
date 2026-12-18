@@ -15,6 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, TransactionBehavior, params};
 
+use crate::config::base_address;
 use crate::firebase::{Envelope, kind_name};
 use crate::message::{ChatMessage, Kind};
 
@@ -23,6 +24,8 @@ pub const HISTORY_FILE: &str = "history.db";
 /// Layout of the file. A file with a higher number was written by a later
 /// Hermes and is left alone.
 const LAYOUT: i64 = 1;
+/// What `kind` says in the file for an invitation that has been answered.
+const ANSWERED: &str = "answered";
 /// How long to wait for another Hermes that is writing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -160,14 +163,23 @@ impl History {
         Ok((rows.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect(), last))
     }
 
-    /// Forgets the invitations `account` received from the user `sender`,
-    /// once they are answered.
-    pub fn forget_invitations(&self, account: &str, sender: &str) -> Result<()> {
+    /// Marks the invitations `account` received from the user `sender`, or
+    /// from `address`, as answered. They stay in the history. The address
+    /// counts too, because someone who made a new account has a new user ID.
+    pub fn answer_invitations(&self, account: &str, sender: &str, address: &str) -> Result<()> {
         self.db.execute(
-            "DELETE FROM messages WHERE account = ?1 AND sender = ?2 AND kind = ?3 AND NOT outgoing",
-            params![account, sender, kind_name(Kind::Invite)],
+            "UPDATE messages SET kind = ?1 WHERE account = ?2 AND kind = ?3 AND NOT outgoing
+             AND (sender = ?4 OR (json_valid(message) AND json_extract(message, '$.fromEmail') = ?5))",
+            params![ANSWERED, account, kind_name(Kind::Invite), sender, base_address(address)],
         )?;
         Ok(())
+    }
+
+    /// The IDs of the invitations `account` has answered.
+    pub fn answered(&self, account: &str) -> Result<Vec<String>> {
+        let mut query = self.db.prepare("SELECT id FROM messages WHERE account = ?1 AND kind = ?2")?;
+        let ids = query.query_map(params![account, ANSWERED], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
     }
 }
 
@@ -274,7 +286,7 @@ mod tests {
         assert_eq!(bodies(history.recent(ME, 10).unwrap()), vec!["for alice"]);
         assert!(history.invitations(ME, 10).unwrap().is_empty());
         assert_eq!(bodies(history.received_after(ME, 0).unwrap().0), vec!["for alice"]);
-        history.forget_invitations(ME, "carol").unwrap();
+        history.answer_invitations(ME, "carol", "carol@example.com").unwrap();
         assert_eq!(history.invitations("bob@example.com", 10).unwrap().len(), 1);
     }
 
@@ -318,9 +330,28 @@ mod tests {
         assert_eq!(history.received_after(ME, start).unwrap().0.len(), 1, "a new one");
         assert_eq!(history.invitations(ME, 10).unwrap().len(), 2);
 
-        history.forget_invitations(ME, "carol").unwrap();
+        history.answer_invitations(ME, "carol", "carol@example.com").unwrap();
         let left = history.invitations(ME, 10).unwrap();
         assert_eq!(left.iter().map(|message| message.from.as_str()).collect::<Vec<_>>(), vec!["dave@example.com"]);
+    }
+
+    #[test]
+    fn an_answered_invitation_stays_in_the_history() {
+        let mut history = History::in_memory();
+        // Carol deleted her account and made a new one, so her user ID changed.
+        history.save(ME, "alice", &one("-Nold", invitation("carol-before", 1).1)).unwrap();
+        let mut again = invitation("carol", 2);
+        again.1.from_email = "carol@example.com".into();
+        history.db.execute("UPDATE messages SET message = replace(message, 'carol-before@', 'carol@')", []).unwrap();
+        history.save(ME, "alice", &[again, invitation("dave", 3)]).unwrap();
+        history.answer_invitations(ME, "carol", "Carol+hermes@Example.com").unwrap();
+        assert_eq!(history.recent(ME, 10).unwrap().len(), 3, "nothing is lost");
+        assert_eq!(history.invitations(ME, 10).unwrap().len(), 1, "only dave still waits");
+        assert_eq!(history.answered(ME).unwrap().len(), 2);
+        history.save(ME, "alice", &[invitation("carol", 2)]).unwrap();
+        assert_eq!(history.invitations(ME, 10).unwrap().len(), 1, "read again from the database");
+        history.save(ME, "alice", &[invitation("carol", 9)]).unwrap();
+        assert_eq!(history.invitations(ME, 10).unwrap().len(), 2, "a new invitation waits again");
     }
 
     #[test]
@@ -329,9 +360,10 @@ mod tests {
         let sent = Envelope { kind: "invite".into(), ..from("alice", "my own invitation", 3) };
         history.save(ME, "alice", &one("-Na", from("carol", "a chat", 1))).unwrap();
         history.save(ME, "alice", &[invitation("carol", 2), ("-Nb".into(), sent)]).unwrap();
-        history.forget_invitations(ME, "carol").unwrap();
-        history.forget_invitations(ME, "alice").unwrap();
-        assert_eq!(bodies(history.recent(ME, 10).unwrap()), vec!["a chat", "my own invitation"]);
+        history.answer_invitations(ME, "carol", "carol@example.com").unwrap();
+        history.answer_invitations(ME, "alice", ME).unwrap();
+        assert_eq!(bodies(history.recent(ME, 10).unwrap()), vec!["a chat", "hello", "my own invitation"]);
+        assert_eq!(history.answered(ME).unwrap().len(), 1, "one's own were never a question");
     }
 
     #[test]

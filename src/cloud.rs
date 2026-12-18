@@ -323,14 +323,15 @@ impl Cloud {
         Ok(found.as_str().filter(|uid| firebase::is_uid(uid)).map(str::to_owned))
     }
 
-    /// Records that the user accepts messages from `other_uid`. That answers
-    /// an invitation from them, so one that waits is deleted with it.
-    pub async fn accept_contact(&self, other_uid: &str) -> Result<()> {
+    /// Records that the user accepts messages from `other_uid`, whose address
+    /// is `address`. That answers an invitation from them, so one that waits is
+    /// deleted from the database with it. The history keeps it.
+    pub async fn accept_contact(&self, other_uid: &str, address: &str) -> Result<()> {
         let uid = self.uid().await?;
         let mut update = firebase::deletion("inbox", &uid, &[other_uid.to_owned()]);
         update[format!("contacts/{uid}/{other_uid}")] = json!(true);
         self.request(Method::PATCH, "", None, Some(&update)).await?;
-        self.history().forget_invitations(&self.account, other_uid)
+        self.history().answer_invitations(&self.account, other_uid, address)
     }
 
     fn history(&self) -> MutexGuard<'_, History> {
@@ -352,7 +353,7 @@ impl Cloud {
         let mut found = 0;
         for address in friend_addresses {
             if let Some(uid) = self.uid_for(address).await? {
-                self.accept_contact(&uid).await?;
+                self.accept_contact(&uid, address).await?;
                 found += 1;
             }
         }
@@ -488,6 +489,11 @@ impl Cloud {
     /// Up to `limit` of the newest invitations in the history, oldest first.
     pub fn invitations(&self, limit: usize) -> Result<Vec<ChatMessage>> {
         self.history().invitations(&self.account, limit)
+    }
+
+    /// The IDs of invitations in the history that have been answered.
+    pub fn answered(&self) -> Result<Vec<String>> {
+        self.history().answered(&self.account)
     }
 
     /// Where the history ends now, for [`Cloud::watch`].
@@ -689,7 +695,7 @@ pub(crate) mod tests {
 
     /// An invitation waiting under the user ID of `sender`.
     fn waiting(sender: &str) -> Envelope {
-        Envelope { from: sender.into(), kind: "invite".into(), ..at("invite", 1) }
+        Envelope { from: sender.into(), from_email: format!("{sender}@example.com"), kind: "invite".into(), ..at("invite", 1) }
     }
 
     /// Answers a read of `folder` with `entries`, and everything else with null.
@@ -926,7 +932,7 @@ pub(crate) mod tests {
             let server = holding("inbox", json!({ "u7": waiting("u7"), "u8": waiting("u8") })).await;
             let cloud = cloud(&server);
             cloud.collect().await.unwrap();
-            cloud.accept_contact("u7").await.unwrap();
+            cloud.accept_contact("u7", "bob@example.com").await.unwrap();
             let last: Value = serde_json::from_str(&server.database_requests().pop().unwrap().body).unwrap();
             assert_eq!(last, json!({ "contacts/u1/u7": true, "inbox/u1/u7": null }));
             assert_eq!(cloud.invitations(20).unwrap().len(), 1, "the other one still waits");
@@ -944,7 +950,7 @@ pub(crate) mod tests {
             .await;
             let cloud = cloud(&server);
             cloud.collect().await.unwrap();
-            assert!(cloud.accept_contact("u7").await.is_err());
+            assert!(cloud.accept_contact("u7", "bob@example.com").await.is_err());
             assert_eq!(cloud.invitations(20).unwrap().len(), 1);
         });
     }

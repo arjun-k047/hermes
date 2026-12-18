@@ -238,7 +238,7 @@ fn the_client_works_under_the_rules_from_sign_up_to_deletion() {
         assert_eq!(cloud.uid_for("bob+hermes@example.com").await.unwrap().as_deref(), Some("u2"));
         cloud.collect().await.unwrap();
         assert_eq!((count(&stored, "inbox/u1"), count(&stored, "sent/u1")), (1, 0), "only the invitation waits");
-        cloud.accept_contact("u2").await.unwrap();
+        cloud.accept_contact("u2", "bob@example.com").await.unwrap();
         assert_eq!((count(&stored, "inbox/u1"), count(&stored, "contacts/u1")), (0, 1));
         for kind in [Kind::Chat, Kind::Invite, Kind::Accept] {
             let mut message = outgoing("hello");
@@ -250,11 +250,11 @@ fn the_client_works_under_the_rules_from_sign_up_to_deletion() {
         let error = cloud.send(&outgoing("hi"), &["u2".into(), "u3".into()]).await.unwrap_err().to_string();
         assert!(error.contains("Permission denied"), "u3 has not accepted alice: {error}");
         assert_eq!((count(&stored, "inbox/u2"), count(&stored, "inbox/u3"), count(&stored, "sent")), (3, 0, 0));
-        assert_eq!(cloud.recent(20).unwrap().len(), 5, "two old messages and three sent ones");
+        assert_eq!(cloud.recent(20).unwrap().len(), 6, "three old messages, also the answered invitation, and three sent ones");
 
         assert!(cloud.revoke_contact("bob@example.com").await.unwrap());
         assert_eq!(count(&stored, "contacts/u1"), 0);
-        cloud.accept_contact("u2").await.unwrap();
+        cloud.accept_contact("u2", "bob@example.com").await.unwrap();
         let late = json!({ "-Nlate": stored_message("u2", "chat", 9) });
         let whole = json!({ "inbox": { "u1": late, "u2": {} }, "contacts": { "u1": { "u2": true } }, "emailToUid": { "alice@example,com": "u1" } });
         *stored.lock().unwrap() = Database::from_json(&whole, NOW);
