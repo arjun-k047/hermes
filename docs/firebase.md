@@ -103,8 +103,8 @@ Known gaps. The first is planned for 0.6:
 case notices. The rules are evaluated by `src/rules/engine.rs`, which follows
 Firebase's documentation but is not Firebase.
 
-So, before publishing the rules of 0.5.2, check these in the console's Rules
-Playground:
+So, before publishing changed rules, check these in the console's Rules
+Playground. It tests what is in the editor, published or not:
 
 1. The rules are accepted without an error or a warning.
 2. Signed in with a verified address, a read of one's own inbox succeeds; with
@@ -112,13 +112,19 @@ Playground:
 3. An invitation from a stranger succeeds. The same as `chat` fails, and so
    does one with another user's `from`, the ID `zzzzzzzzzzzzzzzzzzzz`, a `to`
    that is a text, or `sentAt` set to 1.
-4. A write to `/inbox/<uid>/<id>/extra/x/y` fails. The rules rely on Firebase
-   also checking the levels above the place written to.
+4. A `set` of `{"z": "hi"}` at `/inbox/<uid>/<id>/extra/x/y` fails. The rules
+   rely on Firebase also checking the levels above the place written to. This
+   write fails for other reasons too, so it does not prove that by itself. Two
+   extra rules in the editor do, without publishing them: below
+   `"$k": { ".write": "auth !== null" }` the same write succeeds, and with
+   `"$other": { ".validate": false }` added inside `$k` it fails.
 5. A user whose address has several dots (`a.b.c@gmail.com`) can write
-   `/emailToUid/a,b,c@gmail,com`, and nobody else can.
+   `/emailToUid/a,b,c@gmail,com`, and nobody else can. The Playground takes only
+   objects as data, so use `update` at `/emailToUid` with the key in the data.
 
-The rules of 0.5.0 passed the checks of that time on 18 December 2026. After
-publishing, a chat between two accounts, both ways, shows that the server's
+The rules of 0.5.2 passed all five on 18 December 2026, before being published,
+and 18 more cases on lengths, patterns and sent copies. Firebase counts
+`length` in UTF-16 units. After publishing, a chat between two accounts, both ways, shows that the server's
 time is accepted (`sentAt` must equal `now`).
 
 ## Signing in
