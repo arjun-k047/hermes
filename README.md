@@ -167,7 +167,7 @@ After that, every command works as before:
 
 - A message to a friend who uses Hermes on Firebase goes into their Hermes inbox and appears in their chat window within a second or two. Friends who do not use it yet get the message by Gmail when Gmail is set up; otherwise Hermes says who could not be reached.
 - Each person's inbox can be read only by them. A message is let into it only from someone they have accepted (saved as a friend), except invitations, which arrive as chat requests, as with mail. `hermes add`, `hermes accept` and the chat window record the people you accept, and the chat window catches up on friends who joined later.
-- A message through Firebase can be up to 4000 characters long; a longer one is refused before anything is sent.
+- A message through Firebase can be up to 4000 characters long and go to at most 50 people; anything more is refused before it is sent.
 - `hermes inbox` and `hermes requests` show messages from both Firebase and Gmail, in time order.
 
 How it works, the data layout and the security rules: [docs/firebase.md](docs/firebase.md).
@@ -208,13 +208,12 @@ HERMES_FIREBASE_API_KEY=<Web API key> HERMES_FIREBASE_DATABASE_URL=https://<proj
 
 Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
-- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes.
+- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules.
 
 Planned, in order. Security comes first, ranked by who could use the gap and what they would gain:
 
 | Version | What | Why at this place |
 |---|---|---|
-| 0.5.2 | Stricter database rules: message IDs must have the form Hermes gives them, the time must be the server's own, and the recipient list is limited | Any stranger with an account can send an invitation, so these gaps are open to everyone; 0.5.1 stops the worst of them in the client |
 | 0.6 | Messages are deleted from the Realtime Database once delivered, and history is kept only on your computer. No sent copies in the database, and one waiting invitation per sender | The database now keeps every message as readable text; what is not stored cannot leak. The invitation limit stops strangers from flooding an inbox |
 | 0.7 | Hybrid post-quantum end-to-end encryption, so the database never holds readable text (details below) | Covers the time before delivery, and the project owner |
 | 0.8 | Sign-in and sender checks: sign out everywhere, the API key restricted to the calls Hermes makes, a longer minimum password, and a warning on mail whose sender Gmail could not verify | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |

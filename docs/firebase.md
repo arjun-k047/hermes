@@ -5,8 +5,7 @@ event stream are read and written in `src/firebase.rs`, sent over HTTPS by
 `src/cloud.rs`, and routed between Firebase and Gmail by `src/carrier.rs`.
 The security rules are in `firebase/database.rules.json`. Checked against the
 live project: sign-in errors and a locked database for anonymous reads. The
-rules as published passed the Rules Playground cases listed under Security
-rules, including an address with several dots. The client's handling of
+rules were made stricter in 0.5.2 (see Security rules). The client's handling of
 errors, expired tokens and hostile data is tested against a local HTTPS
 server (`src/testing.rs`).
 
@@ -54,36 +53,73 @@ multi-path update.
 - `/emailToUid/<key>` can be written only by the user whose verified email
   that key is, and only with their own uid. Any verified user can read a
   single key, which is how a sender finds a recipient.
-- `/contacts/<uid>` and `/sent/<uid>` are readable and writable only by `<uid>`.
+- Reading one's own inbox, sent folder or contacts needs a verified email too.
+  Someone who opened an account for an address before its owner holds an
+  unverified token for up to an hour after the owner takes the account over.
+- `/contacts/<uid>` is written only by `<uid>`: single entries, always `true`,
+  under something that can be a user ID. Entries can be deleted one by one or
+  all together.
+- `/sent/<uid>` is written only by `<uid>`. Copies can be added and deleted,
+  not changed.
 - `/inbox/<uid>` is readable only by `<uid>`. A new message can be added by
   someone `<uid>` has accepted, or by anyone when it is an invitation (it
   then shows as a chat request). Messages cannot be changed afterwards;
   only the owner can delete them.
-- Every message must carry the sender's own uid and verified address, a
-  known kind, a server time no later than now, and a body of at most 4000
-  characters.
+- Every message must have an ID of the form Hermes makes and exactly the known
+  fields, none with a priority:
 
-Known gaps in the rules, to be closed with 0.5.2 and 0.6 (see the README
-roadmap). Until then the client defends itself where it can:
+| Field | Must be |
+|---|---|
+| `from` | the sender's own uid |
+| `fromEmail` | the sender's verified address in lower case, plain ASCII, no comma |
+| `fromName` (optional) | 1 to 40 characters, no line breaks or tabs |
+| `to` | 1 to 50 addresses numbered from 0, each at most 254 characters |
+| `group` (optional) | 1 to 32 of `a-z 0-9 _ . -` |
+| `body` | 1 to 4000 characters |
+| `sentAt` | the server's time at the moment of writing |
+| `kind` | `chat`, `invite` or `accept` |
 
-- The sender chooses `$messageId` freely. An ID that sorts after every real
-  one used to hide all later messages from the chat window; the client no
-  longer relies on the order of IDs. Planned rule:
-  `$messageId.matches(/^-[0-9A-Za-z_-]{19}$/)`.
-- `sentAt` may be any past time, so a modified client can backdate a message.
-  Planned rule: `newData.val() == now`, which the server timestamp meets.
-- `to` has no limit on its length. Planned rule: only indexes 0 to 49.
+- An invitation, which any stranger may send, has one recipient, no group and
+  at most 1000 characters.
+
+Known gaps. The first is planned for 0.6:
+
 - Invitations are not limited in number, so a stranger can fill an inbox.
   Planned: one place per sender for a waiting invitation.
+- Rules cannot count, so a verified user can also fill their own sent folder
+  and contacts.
+- The time inside a message ID is the sender's. The client asks for IDs up to
+  one day ahead and does not rely on their order.
+- The text of a message and a name may hold control characters and invisible
+  ones. The client removes them when it shows them.
 - Any verified user can ask whether an address uses Hermes, which is also how
   a sender finds a recipient.
 
-To check before relying on them: in the console's Rules Playground, a read of
-someone else's inbox fails; a chat message from a stranger fails; an
-invitation from a stranger succeeds; a message with another user's `from`
-fails; a write from an unverified account fails; a user whose address has
-several dots (`a.b.c@gmail.com`) can write `/emailToUid/a,b,c@gmail,com`, and
-nobody else can write that key. All of these passed on 18 December 2026.
+### Tests
+
+`cargo test rules` runs the rules against a table of allowed and refused cases
+(`src/rules/cases.rs`), runs the client against them from sign-up to
+`delete-account`, and changes one part of the rules at a time to check that a
+case notices. The rules are evaluated by `src/rules/engine.rs`, which follows
+Firebase's documentation but is not Firebase.
+
+So, before publishing the rules of 0.5.2, check these in the console's Rules
+Playground:
+
+1. The rules are accepted without an error or a warning.
+2. Signed in with a verified address, a read of one's own inbox succeeds; with
+   `email_verified` set to `false` it fails; a read of someone else's fails.
+3. An invitation from a stranger succeeds. The same as `chat` fails, and so
+   does one with another user's `from`, the ID `zzzzzzzzzzzzzzzzzzzz`, a `to`
+   that is a text, or `sentAt` set to 1.
+4. A write to `/inbox/<uid>/<id>/extra/x/y` fails. The rules rely on Firebase
+   also checking the levels above the place written to.
+5. A user whose address has several dots (`a.b.c@gmail.com`) can write
+   `/emailToUid/a,b,c@gmail,com`, and nobody else can.
+
+The rules of 0.5.0 passed the checks of that time on 18 December 2026. After
+publishing, a chat between two accounts, both ways, shows that the server's
+time is accepted (`sentAt` must equal `now`).
 
 ## Signing in
 
