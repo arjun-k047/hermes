@@ -272,8 +272,8 @@ mod tests {
     fn output_goes_above_the_input_line_one_line_each() {
         let (console, printed) = editing_console();
         console.line("[10:02] bob: hi");
-        console.error("error: unknown nickname joel");
-        assert_eq!(*printed.lock().unwrap(), vec!["[10:02] bob: hi\n", "error: unknown nickname joel\n"]);
+        console.error("error: unknown nickname erin");
+        assert_eq!(*printed.lock().unwrap(), vec!["[10:02] bob: hi\n", "error: unknown nickname erin\n"]);
     }
 
     #[test]

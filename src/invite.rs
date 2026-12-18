@@ -249,15 +249,15 @@ mod tests {
 
     #[test]
     fn nicknames_come_from_the_display_name_or_the_address() {
-        assert_eq!(suggest_nickname(Some("Joel"), "joel.k@example.com"), "joel");
-        assert_eq!(suggest_nickname(Some("Joel Mathew"), "jm@example.com"), "joel-mathew");
-        assert_eq!(suggest_nickname(Some("  ** Joel!! "), "jm@example.com"), "joel");
-        assert_eq!(suggest_nickname(None, "Joel.K+hermes@Example.com"), "joel.k");
+        assert_eq!(suggest_nickname(Some("Erin"), "erin.k@example.com"), "erin");
+        assert_eq!(suggest_nickname(Some("Erin Stone"), "es@example.com"), "erin-stone");
+        assert_eq!(suggest_nickname(Some("  ** Erin!! "), "es@example.com"), "erin");
+        assert_eq!(suggest_nickname(None, "Erin.K+hermes@Example.com"), "erin.k");
         assert_eq!(suggest_nickname(Some("ആലീസ്"), "alice@example.com"), "alice", "no ASCII letters: use the address");
         assert_eq!(suggest_nickname(Some("!!!"), "+tag@example.com"), "friend");
         let long = suggest_nickname(Some(&"x".repeat(50)), "x@example.com");
         assert_eq!(long.len(), 32);
-        for name in ["joel", "joel-mathew", "joel.k", "friend", long.as_str()] {
+        for name in ["erin", "erin-stone", "erin.k", "friend", long.as_str()] {
             assert!(contacts::validate_nickname(name).is_ok(), "{name} should be valid");
         }
     }
@@ -292,27 +292,27 @@ mod tests {
     #[test]
     fn only_invitations_from_strangers_are_requests() {
         let settings = circle();
-        assert!(is_request(&invite_from("joel@example.com", None, "d"), &settings, ME));
+        assert!(is_request(&invite_from("erin@example.com", None, "d"), &settings, ME));
         assert!(!is_request(&invite_from("Bob+hermes@example.com", None, "d"), &settings, ME), "already a friend");
         assert!(!is_request(&invite_from("alice@example.com", None, "d"), &settings, ME), "own invitation");
-        let mut chat = invite_from("joel@example.com", None, "d");
+        let mut chat = invite_from("erin@example.com", None, "d");
         chat.kind = Kind::Chat;
         assert!(!is_request(&chat, &settings, ME), "chat mail from a stranger is not a request");
-        let mut plain = invite_from("joel@example.com", None, "d");
+        let mut plain = invite_from("erin@example.com", None, "d");
         plain.hermes = false;
         assert!(!is_request(&plain, &settings, ME));
         let mut ignoring = circle();
-        ignoring.ignored.insert("joel@example.com".into());
-        assert!(!is_request(&invite_from("Joel@example.com", None, "d"), &ignoring, ME), "ignored");
+        ignoring.ignored.insert("erin@example.com".into());
+        assert!(!is_request(&invite_from("Erin@example.com", None, "d"), &ignoring, ME), "ignored");
     }
 
     #[test]
     fn pending_requests_keep_one_entry_per_sender() {
         let messages = vec![
-            invite_from("joel@example.com", Some("Joel"), "2026-12-17T10:00:00Z"),
+            invite_from("erin@example.com", Some("Erin"), "2026-12-17T10:00:00Z"),
             invite_from("bob@example.com", Some("Bob"), "2026-12-17T10:01:00Z"),
             invite_from("dana@example.com", None, "2026-12-17T10:02:00Z"),
-            invite_from("Joel+hermes@example.com", Some("Joel M\u{1b}[31m"), "2026-12-17T10:03:00Z"),
+            invite_from("Erin+hermes@example.com", Some("Erin M\u{1b}[31m"), "2026-12-17T10:03:00Z"),
         ];
         let requests = pending_requests(&messages, &circle(), ME);
         assert_eq!(
@@ -320,8 +320,8 @@ mod tests {
             vec![
                 Request { address: "dana@example.com".into(), name: None, date: Some("2026-12-17T10:02:00Z".into()) },
                 Request {
-                    address: "joel@example.com".into(),
-                    name: Some("Joel M[31m".into()),
+                    address: "erin@example.com".into(),
+                    name: Some("Erin M[31m".into()),
                     date: Some("2026-12-17T10:03:00Z".into()),
                 },
             ]
@@ -330,12 +330,12 @@ mod tests {
 
     #[test]
     fn request_lines_show_how_to_answer() {
-        let request = Request { address: "joel@example.com".into(), name: Some("Joel".into()), date: None };
+        let request = Request { address: "erin@example.com".into(), name: Some("Erin".into()), date: None };
         let line = request_line(&request, false);
-        assert!(line.contains("Joel <joel@example.com>"), "{line}");
-        assert!(line.contains("hermes accept joel@example.com") && line.contains("hermes ignore joel@example.com"), "{line}");
+        assert!(line.contains("Erin <erin@example.com>"), "{line}");
+        assert!(line.contains("hermes accept erin@example.com") && line.contains("hermes ignore erin@example.com"), "{line}");
         let in_window = request_line(&request, true);
-        assert!(in_window.contains("/accept joel@example.com") && in_window.contains("/ignore joel@example.com"), "{in_window}");
+        assert!(in_window.contains("/accept erin@example.com") && in_window.contains("/ignore erin@example.com"), "{in_window}");
         let unnamed = Request { address: "dana@example.com".into(), name: None, date: None };
         assert!(request_line(&unnamed, false).contains("from dana@example.com"));
     }
@@ -343,9 +343,9 @@ mod tests {
     #[test]
     fn accepting_saves_a_friend_and_unignores() {
         let mut settings = circle();
-        settings.ignored.insert("joel@example.com".into());
-        assert_eq!(accept(&mut settings, "Joel+hermes@example.com", None, Some("Joel")).unwrap(), "joel");
-        assert_eq!(settings.friends["joel"], "joel@example.com");
+        settings.ignored.insert("erin@example.com".into());
+        assert_eq!(accept(&mut settings, "Erin+hermes@example.com", None, Some("Erin")).unwrap(), "erin");
+        assert_eq!(settings.friends["erin"], "erin@example.com");
         assert!(settings.ignored.is_empty());
 
         assert_eq!(accept(&mut settings, "dana@example.com", Some("Dee"), None).unwrap(), "dee");
@@ -358,8 +358,8 @@ mod tests {
         let error = accept(&mut settings, "bob@example.com", None, None).unwrap_err().to_string();
         assert!(error.contains("already"), "{error}");
         assert!(accept(&mut settings, "not-an-address", None, None).is_err());
-        assert!(accept(&mut settings, "joel@example.com", Some("bad name!"), None).is_err());
-        assert!(accept(&mut settings, "joel@example.com", Some("team"), None).is_err(), "group name");
+        assert!(accept(&mut settings, "erin@example.com", Some("bad name!"), None).is_err());
+        assert!(accept(&mut settings, "erin@example.com", Some("team"), None).is_err(), "group name");
         assert_eq!(settings, circle(), "nothing changes on failure");
     }
 

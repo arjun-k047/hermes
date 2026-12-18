@@ -1059,24 +1059,24 @@ mod tests {
     fn added_friend_counts_at_once_and_is_saved() {
         let path = temp_config("add");
         let mut settings = Settings::default();
-        assert!(!watch::should_show(&message_from("joel@example.com"), &settings, "alice@example.com"));
+        assert!(!watch::should_show(&message_from("erin@example.com"), &settings, "alice@example.com"));
 
-        let line = save_friend(&mut settings, "Joel", "joel@example.com", Some(&path)).unwrap();
-        assert_eq!(line, "Added friend joel (joel@example.com).");
+        let line = save_friend(&mut settings, "Erin", "erin@example.com", Some(&path)).unwrap();
+        assert_eq!(line, "Added friend erin (erin@example.com).");
         assert!(
-            watch::should_show(&message_from("joel@example.com"), &settings, "alice@example.com"),
+            watch::should_show(&message_from("erin@example.com"), &settings, "alice@example.com"),
             "incoming filter"
         );
-        assert_eq!(contacts::friend_addresses(&settings), vec!["joel@example.com".to_owned()], "searched for plain replies");
+        assert_eq!(contacts::friend_addresses(&settings), vec!["erin@example.com".to_owned()], "searched for plain replies");
         assert_eq!(
-            contacts::resolve_recipients(&settings, "joel").unwrap().addresses,
-            vec!["joel+hermes@example.com".to_owned()],
+            contacts::resolve_recipients(&settings, "erin").unwrap().addresses,
+            vec!["erin+hermes@example.com".to_owned()],
             "send target"
         );
         assert_eq!(Settings::load(&path).unwrap(), settings, "written to the settings file");
 
-        let line = save_friend(&mut settings, "joel", "joel.k@example.com", Some(&path)).unwrap();
-        assert_eq!(line, "Updated friend joel (joel.k@example.com).");
+        let line = save_friend(&mut settings, "erin", "erin.k@example.com", Some(&path)).unwrap();
+        assert_eq!(line, "Updated friend erin (erin.k@example.com).");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1084,13 +1084,13 @@ mod tests {
     fn accepted_request_is_saved_and_shown_at_once() {
         let path = temp_config("accept");
         let mut settings = Settings::default();
-        settings.ignored.insert("joel@example.com".into());
-        let line = save_acceptance(&mut settings, "Joel+hermes@example.com", None, Some("Joel"), Some(&path)).unwrap();
-        assert_eq!(line, "Accepted joel@example.com; saved as friend joel.");
-        assert!(watch::should_show(&message_from("joel@example.com"), &settings, "alice@example.com"));
+        settings.ignored.insert("erin@example.com".into());
+        let line = save_acceptance(&mut settings, "Erin+hermes@example.com", None, Some("Erin"), Some(&path)).unwrap();
+        assert_eq!(line, "Accepted erin@example.com; saved as friend erin.");
+        assert!(watch::should_show(&message_from("erin@example.com"), &settings, "alice@example.com"));
         assert_eq!(Settings::load(&path).unwrap(), settings, "written to the settings file");
 
-        assert!(save_acceptance(&mut settings, "joel@example.com", None, None, Some(&path)).is_err(), "already a friend");
+        assert!(save_acceptance(&mut settings, "erin@example.com", None, None, Some(&path)).is_err(), "already a friend");
         assert_eq!(Settings::load(&path).unwrap(), settings);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -1130,16 +1130,16 @@ mod tests {
     fn invalid_friend_changes_nothing() {
         let path = temp_config("invalid");
         let mut settings = Settings::default();
-        assert!(save_friend(&mut settings, "joel", "not-an-address", Some(&path)).is_err());
-        assert!(save_friend(&mut settings, "two words", "joel@example.com", Some(&path)).is_err());
+        assert!(save_friend(&mut settings, "erin", "not-an-address", Some(&path)).is_err());
+        assert!(save_friend(&mut settings, "two words", "erin@example.com", Some(&path)).is_err());
         assert_eq!(settings, Settings::default());
         assert!(!path.exists());
     }
 
-    /// Settings with friends joel and bob, saved to `path`.
+    /// Settings with friends erin and bob, saved to `path`.
     fn two_friends(path: &std::path::Path) -> Settings {
         let mut settings = Settings::default();
-        save_friend(&mut settings, "joel", "joel@example.com", Some(path)).unwrap();
+        save_friend(&mut settings, "erin", "erin@example.com", Some(path)).unwrap();
         save_friend(&mut settings, "bob", "bob@example.com", Some(path)).unwrap();
         settings
     }
@@ -1149,15 +1149,15 @@ mod tests {
         let path = temp_config("group");
         let mut settings = two_friends(&path);
 
-        let line = save_group(&mut settings, "Gang", "joel,bob", Some(&path)).unwrap();
-        assert_eq!(line, "Saved group gang: joel, bob.");
+        let line = save_group(&mut settings, "Gang", "erin,bob", Some(&path)).unwrap();
+        assert_eq!(line, "Saved group gang: erin, bob.");
         let recipients = contacts::resolve_recipients(&settings, "gang").unwrap();
         assert_eq!(recipients.group.as_deref(), Some("gang"), "send target");
         assert_eq!(Settings::load(&path).unwrap(), settings, "written to the settings file");
-        assert!(view::friends_listing(&settings).iter().any(|line| line.contains("gang") && line.contains("joel, bob")));
+        assert!(view::friends_listing(&settings).iter().any(|line| line.contains("gang") && line.contains("erin, bob")));
 
-        let line = save_group(&mut settings, "gang", "joel", Some(&path)).unwrap();
-        assert_eq!(line, "Updated group gang: joel.");
+        let line = save_group(&mut settings, "gang", "erin", Some(&path)).unwrap();
+        assert_eq!(line, "Updated group gang: erin.");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1166,10 +1166,10 @@ mod tests {
         let path = temp_config("group-invalid");
         let mut settings = two_friends(&path);
         let before = settings.clone();
-        let error = save_group(&mut settings, "gang", "joel,dave", Some(&path)).unwrap_err().to_string();
+        let error = save_group(&mut settings, "gang", "erin,dave", Some(&path)).unwrap_err().to_string();
         assert!(error.contains("dave"), "unexpected error: {error}");
-        assert!(save_group(&mut settings, "joel", "bob", Some(&path)).is_err(), "name taken by a friend");
-        assert!(save_group(&mut settings, "gang", "joel", None).is_err(), "nowhere to save");
+        assert!(save_group(&mut settings, "erin", "bob", Some(&path)).is_err(), "name taken by a friend");
+        assert!(save_group(&mut settings, "gang", "erin", None).is_err(), "nowhere to save");
         assert_eq!(settings, before);
         assert_eq!(Settings::load(&path).unwrap(), before);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -1179,20 +1179,20 @@ mod tests {
     fn group_line_in_the_window_sends_one_mail_to_everyone() {
         let path = temp_config("group-send");
         let mut settings = two_friends(&path);
-        save_group(&mut settings, "gang", "joel,bob", Some(&path)).unwrap();
+        save_group(&mut settings, "gang", "erin,bob", Some(&path)).unwrap();
 
-        for (line, target) in [("gang movie tonight?", None), ("movie tonight?", Some("gang")), ("@gang movie tonight?", Some("joel"))] {
+        for (line, target) in [("gang movie tonight?", None), ("movie tonight?", Some("gang")), ("@gang movie tonight?", Some("erin"))] {
             let chat::Input::Send { to, body } = chat::parse_line(line, target) else { panic!("{line:?} should send") };
             let recipients = contacts::resolve_recipients(&settings, &to).unwrap();
             let outgoing = outgoing_message("alice@example.com", &settings, &recipients, &body);
-            assert_eq!(outgoing.to, vec!["joel+hermes@example.com".to_owned(), "bob+hermes@example.com".to_owned()]);
+            assert_eq!(outgoing.to, vec!["erin+hermes@example.com".to_owned(), "bob+hermes@example.com".to_owned()]);
 
             let raw = message::build(&outgoing).unwrap();
             assert!(String::from_utf8_lossy(&raw).contains("X-Hermes-Group: gang\r\n"), "{line:?}: group header");
             let received = message::parse(&raw).unwrap();
             assert_eq!(received.to, outgoing.to, "{line:?}: everyone in To");
             assert_eq!(
-                view::inbox_line(&received, &settings, "joel@example.com"),
+                view::inbox_line(&received, &settings, "erin@example.com"),
                 format!("[{}] alice@example.com (group gang): movie tonight?", received.date.clone().unwrap()),
                 "{line:?}: shown with the group name"
             );
@@ -1203,7 +1203,7 @@ mod tests {
     #[test]
     fn unsaved_friend_is_not_kept_in_memory() {
         let mut settings = Settings::default();
-        let error = save_friend(&mut settings, "joel", "joel@example.com", None).unwrap_err().to_string();
+        let error = save_friend(&mut settings, "erin", "erin@example.com", None).unwrap_err().to_string();
         assert!(error.contains("no user configuration folder"), "unexpected error: {error}");
         assert_eq!(settings, Settings::default());
     }
@@ -1291,7 +1291,7 @@ mod tests {
             let server = database(|_| Reply::ok("\"u2\"")).await;
             let too_long = format!("bob {}", "x".repeat(4001));
             let lines = [
-                "nobody hi", "/r too early", "/to nobody", "/group bob joel", "/add alice alice+x@example.com",
+                "nobody hi", "/r too early", "/to nobody", "/group bob erin", "/add alice alice+x@example.com",
                 "/add bob", "/ignore bob@example.com", "/accept bob@example.com", too_long.as_str(), "bob", "/nonsense",
                 "bob still works", "/quit", "bob after quitting",
             ];
@@ -1336,15 +1336,15 @@ mod tests {
     fn removing_names_changes_only_what_was_named() {
         let path = temp_config("remove");
         let mut settings = two_friends(&path);
-        save_group(&mut settings, "gang", "joel,bob", Some(&path)).unwrap();
+        save_group(&mut settings, "gang", "erin,bob", Some(&path)).unwrap();
         let before = settings.clone();
-        for bad in ["nobody", "bo", "two words", "", "bob,joel", "bob@"] {
+        for bad in ["nobody", "bo", "two words", "", "bob,erin", "bob@"] {
             let _ = remove(bad, &mut settings, Some(&path));
             assert_eq!(settings, before, "{bad:?}");
         }
         remove(" BOB ", &mut settings, Some(&path)).unwrap();
-        assert!(!settings.friends.contains_key("bob") && settings.friends.contains_key("joel"));
-        assert_eq!(settings.groups["gang"], vec!["joel".to_owned()]);
+        assert!(!settings.friends.contains_key("bob") && settings.friends.contains_key("erin"));
+        assert_eq!(settings.groups["gang"], vec!["erin".to_owned()]);
         assert_eq!(Settings::load(&path).unwrap(), settings);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

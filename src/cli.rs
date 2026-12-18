@@ -256,12 +256,12 @@ mod tests {
         assert_eq!(parse(&["hermes", "requests"]).command, Command::Requests { limit: 50 });
         assert_eq!(parse(&["hermes", "requests", "-n", "5"]).command, Command::Requests { limit: 5 });
         assert_eq!(
-            parse(&["hermes", "accept", "joel@example.com"]).command,
-            Command::Accept { address: "joel@example.com".into(), name: None }
+            parse(&["hermes", "accept", "erin@example.com"]).command,
+            Command::Accept { address: "erin@example.com".into(), name: None }
         );
         assert_eq!(
-            parse(&["hermes", "accept", "joel@example.com", "--name", "joel"]).command,
-            Command::Accept { address: "joel@example.com".into(), name: Some("joel".into()) }
+            parse(&["hermes", "accept", "erin@example.com", "--name", "erin"]).command,
+            Command::Accept { address: "erin@example.com".into(), name: Some("erin".into()) }
         );
         assert_eq!(parse(&["hermes", "ignore", "x@example.com"]).command, Command::Ignore { address: "x@example.com".into() });
         assert!(Cli::try_parse_from(["hermes", "accept"]).is_err());

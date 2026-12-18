@@ -409,8 +409,8 @@ mod tests {
 
     #[test]
     fn unknown_names_point_to_hermes_add() {
-        let error = resolve_recipients(&settings_with_friends(), "joel").unwrap_err().to_string();
-        assert!(error.contains("hermes add joel"), "unexpected error: {error}");
+        let error = resolve_recipients(&settings_with_friends(), "erin").unwrap_err().to_string();
+        assert!(error.contains("hermes add erin"), "unexpected error: {error}");
         assert!(resolve_recipients(&Settings::default(), " , ").is_err());
     }
 

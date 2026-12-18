@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn empty_lines_do_nothing() {
         assert_eq!(parse_line("", None), Input::Nothing);
-        assert_eq!(parse_line("   ", Some("joel")), Input::Nothing);
+        assert_eq!(parse_line("   ", Some("erin")), Input::Nothing);
     }
 
     #[test]
@@ -158,15 +158,15 @@ mod tests {
         assert_eq!(parse_line(" /HELP ", None), Input::Help);
         assert_eq!(parse_line("/?", None), Input::Help);
         assert_eq!(parse_line("/quit", None), Input::Quit);
-        assert_eq!(parse_line("/exit", Some("joel")), Input::Quit);
+        assert_eq!(parse_line("/exit", Some("erin")), Input::Quit);
     }
 
     #[test]
     fn to_sets_or_clears_the_default_recipients() {
-        assert_eq!(parse_line("/to joel", None), Input::SetTarget("joel".into()));
-        assert_eq!(parse_line("/to joel,bob", None), Input::SetTarget("joel,bob".into()));
-        assert_eq!(parse_line("/to", Some("joel")), Input::ClearTarget);
-        assert!(matches!(parse_line("/to joel bob", None), Input::Problem(_)), "recipients are one word");
+        assert_eq!(parse_line("/to erin", None), Input::SetTarget("erin".into()));
+        assert_eq!(parse_line("/to erin,bob", None), Input::SetTarget("erin,bob".into()));
+        assert_eq!(parse_line("/to", Some("erin")), Input::ClearTarget);
+        assert!(matches!(parse_line("/to erin bob", None), Input::Problem(_)), "recipients are one word");
     }
 
     #[test]
@@ -177,28 +177,28 @@ mod tests {
 
     #[test]
     fn first_word_names_the_recipients() {
-        assert_eq!(parse_line("joel hello there", None), send("joel", "hello there"));
-        assert_eq!(parse_line("joel,bob dinner at 8?", None), send("joel,bob", "dinner at 8?"));
+        assert_eq!(parse_line("erin hello there", None), send("erin", "hello there"));
+        assert_eq!(parse_line("erin,bob dinner at 8?", None), send("erin,bob", "dinner at 8?"));
         assert_eq!(parse_line("gang movie tonight?", None), send("gang", "movie tonight?"));
         assert_eq!(parse_line("bob@example.com  spaced  out", None), send("bob@example.com", "spaced  out"));
     }
 
     #[test]
     fn recipients_without_text_are_a_problem() {
-        assert!(matches!(parse_line("joel", None), Input::Problem(_)));
-        assert!(matches!(parse_line("joel   ", None), Input::Problem(_)));
+        assert!(matches!(parse_line("erin", None), Input::Problem(_)));
+        assert!(matches!(parse_line("erin   ", None), Input::Problem(_)));
     }
 
     #[test]
     fn default_recipients_receive_whole_lines() {
         assert_eq!(parse_line("movie tonight?", Some("gang")), send("gang", "movie tonight?"));
-        assert_eq!(parse_line("joel is coming", Some("gang")), send("gang", "joel is coming"));
+        assert_eq!(parse_line("erin is coming", Some("gang")), send("gang", "erin is coming"));
     }
 
     #[test]
     fn at_prefix_overrides_the_default_once() {
         assert_eq!(parse_line("@bob hi there", Some("gang")), send("bob", "hi there"));
-        assert_eq!(parse_line("@joel,bob hi", None), send("joel,bob", "hi"));
+        assert_eq!(parse_line("@erin,bob hi", None), send("erin,bob", "hi"));
         assert!(matches!(parse_line("@bob", Some("gang")), Input::Problem(_)));
         assert!(matches!(parse_line("@ hi", None), Input::Problem(_)));
     }
@@ -206,14 +206,14 @@ mod tests {
     #[test]
     fn add_takes_a_nickname_and_an_address() {
         assert_eq!(
-            parse_line("/add joel joel@example.com", None),
-            Input::AddFriend { nickname: "joel".into(), address: "joel@example.com".into() }
+            parse_line("/add erin erin@example.com", None),
+            Input::AddFriend { nickname: "erin".into(), address: "erin@example.com".into() }
         );
         assert_eq!(
-            parse_line("/ADD  Joel   joel@example.com ", Some("gang")),
-            Input::AddFriend { nickname: "Joel".into(), address: "joel@example.com".into() }
+            parse_line("/ADD  Erin   erin@example.com ", Some("gang")),
+            Input::AddFriend { nickname: "Erin".into(), address: "erin@example.com".into() }
         );
-        for wrong in ["/add", "/add joel", "/add joel joel@example.com extra"] {
+        for wrong in ["/add", "/add erin", "/add erin erin@example.com extra"] {
             let Input::Problem(message) = parse_line(wrong, None) else { panic!("{wrong:?} should be a problem") };
             assert!(message.contains("/add <nickname> <address>"), "unexpected message: {message}");
         }
@@ -222,14 +222,14 @@ mod tests {
     #[test]
     fn group_takes_a_name_and_a_member_list() {
         assert_eq!(
-            parse_line("/group gang joel,bob", None),
-            Input::SetGroup { name: "gang".into(), members: "joel,bob".into() }
+            parse_line("/group gang erin,bob", None),
+            Input::SetGroup { name: "gang".into(), members: "erin,bob".into() }
         );
         assert_eq!(
-            parse_line("/GROUP Gang  joel,bob ", Some("joel")),
-            Input::SetGroup { name: "Gang".into(), members: "joel,bob".into() }
+            parse_line("/GROUP Gang  erin,bob ", Some("erin")),
+            Input::SetGroup { name: "Gang".into(), members: "erin,bob".into() }
         );
-        for wrong in ["/group", "/group gang", "/group gang joel, bob"] {
+        for wrong in ["/group", "/group gang", "/group gang erin, bob"] {
             let Input::Problem(message) = parse_line(wrong, None) else { panic!("{wrong:?} should be a problem") };
             assert!(message.contains("/group <name> <nick1,nick2>"), "unexpected message: {message}");
         }
@@ -239,7 +239,7 @@ mod tests {
     fn group_names_work_as_recipients() {
         assert_eq!(parse_line("gang movie tonight?", None), send("gang", "movie tonight?"));
         assert_eq!(parse_line("/to gang", None), Input::SetTarget("gang".into()));
-        assert_eq!(parse_line("@gang see you", Some("joel")), send("gang", "see you"));
+        assert_eq!(parse_line("@gang see you", Some("erin")), send("gang", "see you"));
     }
 
     #[test]
@@ -251,14 +251,14 @@ mod tests {
     #[test]
     fn accept_takes_an_address_and_an_optional_nickname() {
         assert_eq!(
-            parse_line("/accept joel@example.com", None),
-            Input::Accept { address: "joel@example.com".into(), nickname: None }
+            parse_line("/accept erin@example.com", None),
+            Input::Accept { address: "erin@example.com".into(), nickname: None }
         );
         assert_eq!(
-            parse_line("/ACCEPT  joel@example.com  Joel ", Some("gang")),
-            Input::Accept { address: "joel@example.com".into(), nickname: Some("Joel".into()) }
+            parse_line("/ACCEPT  erin@example.com  Erin ", Some("gang")),
+            Input::Accept { address: "erin@example.com".into(), nickname: Some("Erin".into()) }
         );
-        for wrong in ["/accept", "/accept joel", "/accept joel@example.com joel extra"] {
+        for wrong in ["/accept", "/accept erin", "/accept erin@example.com erin extra"] {
             let Input::Problem(message) = parse_line(wrong, None) else { panic!("{wrong:?} should be a problem") };
             assert!(message.contains("/accept <address>"), "unexpected message: {message}");
         }
@@ -266,8 +266,8 @@ mod tests {
 
     #[test]
     fn ignore_takes_one_address() {
-        assert_eq!(parse_line("/ignore joel@example.com", None), Input::Ignore("joel@example.com".into()));
-        for wrong in ["/ignore", "/ignore joel", "/ignore a@example.com b@example.com"] {
+        assert_eq!(parse_line("/ignore erin@example.com", None), Input::Ignore("erin@example.com".into()));
+        for wrong in ["/ignore", "/ignore erin", "/ignore a@example.com b@example.com"] {
             let Input::Problem(message) = parse_line(wrong, None) else { panic!("{wrong:?} should be a problem") };
             assert!(message.contains("/ignore <address>"), "unexpected message: {message}");
         }

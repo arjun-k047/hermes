@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn email_keys_drop_dots_plus_tags_and_case() {
-        assert_eq!(email_key("Joel.K+hermes@Example.com").unwrap(), "joel,k@example,com");
+        assert_eq!(email_key("Erin.K+hermes@Example.com").unwrap(), "erin,k@example,com");
         assert_eq!(email_key("bob@example.com").unwrap(), "bob@example,com");
         for bad in ["a$b@example.com", "a#b@example.com", "a[b]@example.com", "a/b@example.com", "not-an-address"] {
             assert!(email_key(bad).is_err(), "{bad} should be refused");
