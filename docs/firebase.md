@@ -129,10 +129,12 @@ Playground. It tests what is in the editor, published or not:
 
 The rules of 0.5.2 passed the checks of that time on 18 December 2026, and 18
 more cases on lengths, patterns and sent copies, and were then published. The
-rules of 0.6 passed all five the same day, not yet published, and 19 more
-cases between two real accounts, one of which had accepted the other. Firebase
-counts `length` in UTF-16 units. After publishing, a chat between two accounts,
-both ways, shows that the server's time is accepted (`sentAt` must equal `now`).
+rules of 0.6 passed all five the same day, and 19 more cases between two real
+accounts, one of which had accepted the other. They were then published, and an
+invitation, a second one while it waited, its acceptance and a chat both ways
+between two 0.6 clients behaved as described here. Firebase counts `length` in
+UTF-16 units. After publishing other rules, such a chat shows that the server's
+time is accepted (`sentAt` must equal `now`).
 
 ## Signing in
 
