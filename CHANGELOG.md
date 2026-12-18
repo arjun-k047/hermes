@@ -6,6 +6,38 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - not released yet
+
+Publish the new rules in the Firebase console together with this version.
+Versions before 0.6 can still chat under them, but can no longer send
+invitations to people who have not accepted them yet.
+
+### Changed
+
+- Firebase no longer keeps messages. Each one is saved in a history on your
+  computer (`history.db`, next to the settings file) and then deleted from the
+  database. Sent messages are kept only there. The first run moves what older
+  versions left in the database.
+- `hermes inbox` and the chat window show the history, also without a
+  connection. The window opens with the latest messages and the chat requests
+  that wait for an answer, so messages that arrived meanwhile are no longer
+  skipped.
+- With one account on two computers, a message stays on the computer that
+  collects it first, or on both when both chat windows are open.
+- `hermes delete-account` keeps the history on this computer and says where it
+  is.
+
+### Security
+
+- A stranger can have one invitation waiting in your inbox, until you answer
+  it. Before, there was no limit. An ignored one keeps its place, so nothing
+  more comes from that account.
+
+### Fixed
+
+- A chat request that was accepted came back as a new request when the friend
+  was removed later.
+
 ## [0.5.2] - not released yet
 
 The new rules take effect when they are published in the Firebase console.
