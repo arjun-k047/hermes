@@ -261,16 +261,16 @@ mod tests {
     #[test]
     fn a_shown_name_reaches_the_friend_who_used_it() {
         let mut settings = Settings::default();
-        add_friend(&mut settings, "carol1", "carol@example.com").unwrap();
-        let names = shown(&[("Dr.Carol", "Carol+hermes@Example.com")]);
-        for spec in ["Dr.Carol", "dr.CAROL", "dr.carol,carol1"] {
+        add_friend(&mut settings, "bruce1", "bruce@example.com").unwrap();
+        let names = shown(&[("Dr.Bruce", "Bruce+hermes@Example.com")]);
+        for spec in ["Dr.Bruce", "dr.BRUCE", "dr.bruce,bruce1"] {
             assert_eq!(
                 resolve_recipients_with(&settings, spec, &names).unwrap().addresses,
-                vec!["carol+hermes@example.com".to_owned()],
+                vec!["bruce+hermes@example.com".to_owned()],
                 "{spec}"
             );
         }
-        assert!(resolve_recipients(&settings, "Dr.Carol").is_err(), "only the chat window knows shown names");
+        assert!(resolve_recipients(&settings, "Dr.Bruce").is_err(), "only the chat window knows shown names");
     }
 
     #[test]

@@ -400,9 +400,9 @@ mod tests {
     #[test]
     fn sent_line_names_friend_recipients() {
         let mut settings = settings();
-        settings.name = Some("Aju".into());
+        settings.name = Some("Clark".into());
         let to = vec!["bob+hermes@example.com".to_owned()];
-        assert_eq!(sent_line(&settings, &to, None, "hello there", "T"), "[T] Aju → bob: hello there");
+        assert_eq!(sent_line(&settings, &to, None, "hello there", "T"), "[T] Clark → bob: hello there");
     }
 
     #[test]
