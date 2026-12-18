@@ -40,6 +40,11 @@ const TOKEN_URL: &str = "https://securetoken.googleapis.com/v1/token";
 /// Characters of a Firebase push ID, in sort order.
 const PUSH_CHARS: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
 
+/// Longest message body the security rules accept.
+pub const MAX_BODY_LEN: usize = 4000;
+/// Latest time a message can carry: the end of the year 9999, in milliseconds.
+const MAX_SENT_AT: i64 = 253_402_300_799_999;
+
 /// The two values a client needs to reach the Hermes Firebase project.
 ///
 /// Neither is secret: the Web API key identifies the project to Firebase
@@ -82,7 +87,9 @@ impl FirebaseConfig {
         let firebase_host = [".firebasedatabase.app", ".firebaseio.com"]
             .iter()
             .any(|suffix| host.ends_with(suffix) && host.len() > suffix.len());
-        if !firebase_host || host.contains(['/', '?', '#', '@']) {
+        // Only characters of a host name: `\` and others end the host for an
+        // HTTP client, which would send the sign-in somewhere else.
+        if !firebase_host || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
             bail!("{database_url} is not a Firebase Realtime Database URL");
         }
         Ok(Self { api_key: api_key.to_owned(), database_url: database_url.to_owned() })
@@ -107,8 +114,12 @@ impl FirebaseConfig {
 
     /// REST URL of a database location (`path` without a leading `/`),
     /// authenticated with `id_token`. An empty path is the database root.
+    ///
+    /// Each part of the path is percent-encoded. Other people choose the IDs
+    /// of messages they send, and a `?` in one would otherwise end the path.
     pub fn data_url(&self, path: &str, id_token: &str) -> String {
-        format!("{}/{}.json?auth={id_token}", self.database_url, path.trim_matches('/'))
+        let path: Vec<String> = path.trim_matches('/').split('/').map(encode_key).collect();
+        format!("{}/{}.json?auth={}", self.database_url, path.join("/"), percent_encode(id_token))
     }
 
     /// Like [`FirebaseConfig::data_url`], asking only for the keys of the
@@ -124,6 +135,9 @@ impl FirebaseConfig {
         if let Some(start) = &query.start_at {
             url.push_str(&format!("&startAt=%22{}%22", percent_encode(start)));
         }
+        if let Some(end) = &query.end_at {
+            url.push_str(&format!("&endAt=%22{}%22", percent_encode(end)));
+        }
         if let Some(count) = query.limit_to_last {
             url.push_str(&format!("&limitToLast={count}"));
         }
@@ -136,6 +150,8 @@ impl FirebaseConfig {
 pub struct KeyQuery {
     /// Only children whose key is this one or later.
     pub start_at: Option<String>,
+    /// Only children whose key is this one or earlier.
+    pub end_at: Option<String>,
     /// Only the last this many children.
     pub limit_to_last: Option<usize>,
 }
@@ -160,6 +176,12 @@ fn percent_encode(text: &str) -> String {
             _ => format!("%{byte:02X}"),
         })
         .collect()
+}
+
+/// Percent-encodes a database key for a URL path, leaving the `,` and `@` of
+/// address keys readable.
+fn encode_key(key: &str) -> String {
+    percent_encode(key).replace("%2C", ",").replace("%40", "@")
 }
 
 /// Body of a sign-up or password sign-in request.
@@ -199,6 +221,21 @@ pub struct Tokens {
     pub expires_in: u64,
 }
 
+impl Tokens {
+    /// Puts the fields of a reply together, refusing one that lacks any.
+    fn checked(uid: String, id_token: String, refresh_token: String, expires_in: &str) -> Result<Self> {
+        if !is_uid(&uid) || id_token.is_empty() || refresh_token.is_empty() {
+            bail!("Firebase Authentication sent an incomplete reply");
+        }
+        Ok(Self { uid, id_token, refresh_token, expires_in: expires_in.parse()? })
+    }
+}
+
+/// Reports whether `text` can be a user ID, which is used as a database key.
+pub fn is_uid(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(|c| c.is_control() || matches!(c, '/' | '.' | '$' | '#' | '[' | ']'))
+}
+
 /// Reads the reply to a sign-up or sign-in request.
 pub fn parse_sign_in(body: &str) -> Result<Tokens> {
     #[derive(Deserialize)]
@@ -210,12 +247,7 @@ pub fn parse_sign_in(body: &str) -> Result<Tokens> {
         expires_in: String,
     }
     let reply: Reply = serde_json::from_str(body)?;
-    Ok(Tokens {
-        uid: reply.local_id,
-        id_token: reply.id_token,
-        refresh_token: reply.refresh_token,
-        expires_in: reply.expires_in.parse()?,
-    })
+    Tokens::checked(reply.local_id, reply.id_token, reply.refresh_token, &reply.expires_in)
 }
 
 /// Reads the reply to a token refresh, which uses different field names.
@@ -228,12 +260,7 @@ pub fn parse_refresh(body: &str) -> Result<Tokens> {
         expires_in: String,
     }
     let reply: Reply = serde_json::from_str(body)?;
-    Ok(Tokens {
-        uid: reply.user_id,
-        id_token: reply.id_token,
-        refresh_token: reply.refresh_token,
-        expires_in: reply.expires_in.parse()?,
-    })
+    Tokens::checked(reply.user_id, reply.id_token, reply.refresh_token, &reply.expires_in)
 }
 
 /// Reads whether the signed-in user's email is verified from a lookup reply.
@@ -368,9 +395,12 @@ impl Envelope {
         value
     }
 
-    /// The message as the rest of Hermes sees it. Unknown kinds read as chat.
+    /// The message as the rest of Hermes sees it. Unknown kinds read as chat,
+    /// and a time outside 1970 to 9999 as unknown.
     pub fn to_chat_message(&self, id: &str) -> ChatMessage {
-        let date = mail_parser::DateTime::from_timestamp(self.sent_at.div_euclid(1000)).to_rfc3339();
+        let date = (1..=MAX_SENT_AT)
+            .contains(&self.sent_at)
+            .then(|| mail_parser::DateTime::from_timestamp(self.sent_at / 1000).to_rfc3339());
         ChatMessage {
             from: self.from_email.clone(),
             from_name: self.from_name.clone(),
@@ -379,7 +409,7 @@ impl Envelope {
             body: self.body.clone(),
             message_id: Some(id.to_owned()),
             in_reply_to: None,
-            date: Some(date),
+            date,
             hermes: true,
             kind: Kind::from_header(&self.kind),
         }
@@ -420,7 +450,12 @@ impl SseParser {
     /// Adds a chunk of the stream and returns the events it completed.
     /// Partial events are kept until the rest arrives.
     pub fn feed(&mut self, chunk: &str) -> Vec<SseEvent> {
-        self.pending.push_str(&chunk.replace("\r\n", "\n"));
+        self.pending.push_str(chunk);
+        // Done on what is pending, not on the chunk, because a chunk can end
+        // between the two characters of a line break.
+        if self.pending.contains("\r\n") {
+            self.pending = self.pending.replace("\r\n", "\n");
+        }
         let mut events = Vec::new();
         while let Some(end) = self.pending.find("\n\n") {
             let block: String = self.pending.drain(..end + 2).collect();
@@ -678,13 +713,13 @@ mod tests {
     #[test]
     fn queries_order_by_key_and_encode_their_values() {
         let config = config();
-        let query = KeyQuery { start_at: Some("-Nab_c".into()), limit_to_last: Some(20) };
+        let query = KeyQuery { start_at: Some("-Nab_c".into()), end_at: Some("-Nz".into()), limit_to_last: Some(20) };
         assert_eq!(
             config.query_url("inbox/u1", "T", &query),
             "https://hermes-chat-default-rtdb.asia-southeast1.firebasedatabase.app/inbox/u1.json?auth=T\
-             &orderBy=%22%24key%22&startAt=%22-Nab_c%22&limitToLast=20"
+             &orderBy=%22%24key%22&startAt=%22-Nab_c%22&endAt=%22-Nz%22&limitToLast=20"
         );
-        let last = KeyQuery { start_at: None, limit_to_last: Some(1) };
+        let last = KeyQuery { limit_to_last: Some(1), ..KeyQuery::default() };
         assert!(config.query_url("inbox/u1", "T", &last).ends_with("orderBy=%22%24key%22&limitToLast=1"));
         assert_eq!(percent_encode("a b\"/+"), "a%20b%22%2F%2B");
     }
@@ -764,6 +799,157 @@ mod tests {
         for kind in ["chat", "invite", "accept"] {
             assert!(inbox["$messageId"]["kind"][".validate"].as_str().unwrap().contains(kind));
             assert_eq!(kind_name(Kind::from_header(kind)), kind);
+        }
+    }
+
+    #[test]
+    fn config_refuses_hosts_that_only_look_like_firebase() {
+        // HTTP clients read `\` as `/`, so the first one would go to example.com.
+        for bad in [
+            "https://example.com\\.firebaseio.com",
+            "https://user:pw@x.firebaseio.com",
+            "https://example.com/.firebaseio.com",
+            "https://example.com?.firebaseio.com",
+            "https://example.com#.firebaseio.com",
+            "https://example.com%2F.firebaseio.com",
+            "https://exa mple.firebaseio.com",
+            "https://x.firebaseio.com:8443",
+            "https://.firebaseio.com",
+            "HTTPS://x.firebaseio.com",
+            "https://",
+        ] {
+            assert!(FirebaseConfig::new("key", bad).is_err(), "{bad} should be refused");
+        }
+        for key in ["key&x=1", "key#", "key?", "kéy", "  "] {
+            assert!(FirebaseConfig::new(key, "https://x.firebaseio.com").is_err(), "{key:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn database_paths_cannot_change_the_request() {
+        let config = config();
+        // Message IDs are chosen by the sender, so they can hold anything a
+        // Firebase key can, including characters that end a URL path.
+        let url = config.data_url("inbox/u1/x?print=silent&y#z %2e", "T");
+        let path = url.strip_prefix("https://hermes-chat-default-rtdb.asia-southeast1.firebasedatabase.app/").unwrap();
+        assert_eq!(path, "inbox/u1/x%3Fprint%3Dsilent%26y%23z%20%252e.json?auth=T");
+        assert!(config.data_url("emailToUid/a,b@example,com", "T").contains("/emailToUid/a,b@example,com.json?"));
+    }
+
+    #[test]
+    fn hostile_addresses_make_no_database_key() {
+        for bad in ["", " ", "@", "a@", "@b.c", "a@@b.c", "a\u{0}b@example.com", "a\u{1b}[2J@example.com", "+tag@example.com"] {
+            assert!(email_key(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn events_survive_any_split_of_the_stream() {
+        for newline in ["\n", "\r\n"] {
+            let stream = ["event: put", "data: {\"a\":1}", "", "event: keep-alive", "data: null", "", ""].join(newline);
+            let expected = SseParser::default().feed(&stream);
+            assert_eq!(expected.len(), 2);
+            for size in 1..stream.len() {
+                let mut parser = SseParser::default();
+                let mut events = Vec::new();
+                for at in (0..stream.len()).step_by(size) {
+                    events.extend(parser.feed(&stream[at..(at + size).min(stream.len())]));
+                }
+                assert_eq!(events, expected, "{newline:?} in pieces of {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_messages_are_skipped_and_the_good_one_kept() {
+        let altered = |field: &str, value: Value| {
+            let mut stored = serde_json::to_value(envelope()).unwrap();
+            stored[field] = value;
+            stored
+        };
+        let snapshot = event(
+            "put",
+            json!({ "path": "/", "data": {
+                "-Na": altered("body", json!(["not", "text"])),
+                "-Nb": altered("fromEmail", Value::Null),
+                "-Nc": altered("to", json!("bob@example.com")),
+                "-Nd": altered("sentAt", json!(1.5e300)),
+                "-Ne": null, "-Nf": 7, "-Ng": [], "-Nh": "text",
+                "-Ngood": envelope(),
+            }}),
+        );
+        assert_eq!(stream_change(&snapshot).unwrap(), StreamChange::Messages(vec![("-Ngood".into(), envelope())]));
+    }
+
+    #[test]
+    fn malformed_events_are_errors_or_ignored_but_never_messages() {
+        for data in ["", "null", "[]", "7", "{}", r#"{"path":7,"data":{}}"#, r#"{"path":"/"#] {
+            assert!(stream_change(&SseEvent { event: "put".into(), data: data.into() }).is_err(), "{data:?}");
+        }
+        for (path, data) in [("/", json!([envelope()])), ("/", json!("text")), ("/-Na/body", json!("edited")), ("//", json!(1))] {
+            let change = stream_change(&event("put", json!({ "path": path, "data": data }))).unwrap();
+            assert_eq!(change, StreamChange::Ignored, "{path}");
+        }
+        assert_eq!(stream_change(&event("surprise", json!({}))).unwrap(), StreamChange::Ignored);
+    }
+
+    #[test]
+    fn impossible_times_do_not_break_a_message() {
+        // The rules only ask that the time is not in the future.
+        for sent_at in [i64::MIN, i64::MIN + 1, -1, i64::MAX, 253_402_300_800_000] {
+            let mut stored = envelope();
+            stored.sent_at = sent_at;
+            let message = stored.to_chat_message("-Na");
+            assert_eq!(message.date, None, "{sent_at} is not a time a message can have");
+            assert_eq!(message.body, "hello");
+        }
+    }
+
+    #[test]
+    fn sign_in_replies_with_missing_or_bad_fields_are_errors() {
+        let good = json!({ "localId": "u1", "idToken": "ID", "refreshToken": "RT", "expiresIn": "3600" });
+        assert!(parse_sign_in(&good.to_string()).is_ok());
+        for field in ["localId", "idToken", "refreshToken", "expiresIn"] {
+            let mut missing = good.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(parse_sign_in(&missing.to_string()).is_err(), "no {field}");
+            let mut empty = good.clone();
+            empty[field] = json!("");
+            assert!(parse_sign_in(&empty.to_string()).is_err(), "empty {field}");
+        }
+        for expiry in ["-1", "soon", "1.5", "99999999999999999999999"] {
+            let mut odd = good.clone();
+            odd["expiresIn"] = json!(expiry);
+            assert!(parse_sign_in(&odd.to_string()).is_err(), "expires in {expiry}");
+        }
+        for body in ["", "null", "[]", "<html>503</html>"] {
+            assert!(parse_sign_in(body).is_err() && parse_refresh(body).is_err(), "{body:?}");
+        }
+        assert!(parse_refresh(r#"{"user_id":"","id_token":"ID","refresh_token":"RT","expires_in":"3600"}"#).is_err());
+    }
+
+    #[test]
+    fn an_address_counts_as_verified_only_when_the_reply_says_true() {
+        for body in [
+            "{}",
+            r#"{"users":[]}"#,
+            r#"{"users":{}}"#,
+            r#"{"users":[{"emailVerified":"true"}]}"#,
+            r#"{"users":[{"emailVerified":1}]}"#,
+        ] {
+            assert!(!parse_email_verified(body).unwrap(), "{body}");
+        }
+        assert!(parse_email_verified("not json").is_err());
+    }
+
+    #[test]
+    fn every_failure_that_needs_a_new_sign_in_is_recognised() {
+        for code in ["TOKEN_EXPIRED", "INVALID_REFRESH_TOKEN", "USER_NOT_FOUND", "INVALID_ID_TOKEN"] {
+            let reply = json!({ "error": { "message": code } }).to_string();
+            assert_eq!(AuthError::from_reply(&reply), AuthError::SignInAgain, "{code}");
+        }
+        for odd in ["", "[]", r#"{"error":"text"}"#, r#"{"error":{"message":7}}"#, "<html></html>"] {
+            assert_eq!(AuthError::from_reply(odd), AuthError::Other("UNKNOWN".into()), "{odd:?}");
         }
     }
 }

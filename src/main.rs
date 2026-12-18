@@ -30,6 +30,8 @@ mod invite;
 mod message;
 mod secrets;
 mod style;
+#[cfg(test)]
+mod testing;
 mod transport;
 mod view;
 mod watch;
@@ -340,6 +342,17 @@ fn remove(target: &str, settings: &mut Settings, path: Option<&Path>) -> Result<
         let name = contacts::validate_nickname(target)?;
         if let Some(address) = contacts::remove_friend(settings, &name) {
             save(settings, path)?;
+            // Another nickname may still stand for the same person.
+            let account = settings.active_account.as_deref();
+            if contacts::nickname_for(settings, &address).is_none()
+                && let Some(account) = account
+                && let Err(error) = revoke_on_firebase(account, settings, &address)
+            {
+                eprintln!(
+                    "warning: messages from {address} are no longer shown, but Firebase still lets them into your \
+                     inbox: {error:#}. To stop that, add and remove them again when you are online."
+                );
+            }
             vec![format!("Removed friend {name} ({address}).")]
         } else if contacts::remove_group(settings, &name) {
             save(settings, path)?;
@@ -350,6 +363,16 @@ fn remove(target: &str, settings: &mut Settings, path: Option<&Path>) -> Result<
     };
     lines.iter().for_each(|line| println!("{line}"));
     Ok(())
+}
+
+/// Takes `address` off the people `account` accepts messages from on
+/// Firebase. Does nothing when `account` has no Hermes sign-in here.
+fn revoke_on_firebase(account: &str, settings: &Settings, address: &str) -> Result<()> {
+    if secrets::load_optional(&secrets::firebase_entry_for(account)?)?.is_none() {
+        return Ok(());
+    }
+    let carrier = Carrier::open(account, settings)?;
+    runtime()?.block_on(carrier.revoke_contact(address)).map(drop)
 }
 
 /// What `hermes remove <address>` removed.
@@ -655,6 +678,9 @@ fn outgoing_message(account: &str, settings: &Settings, recipients: &contacts::R
 
 /// Sends `body` from `account` to the recipients named in `to`.
 async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Result<()> {
+    if body.trim().is_empty() {
+        bail!("the message is empty; nothing was sent");
+    }
     let recipients = contacts::resolve_recipients(settings, to)?;
     let outgoing = outgoing_message(account, settings, &recipients, body);
     let delivery = Carrier::open(account, settings)?.send(&outgoing).await?;
@@ -763,7 +789,7 @@ async fn watch(
             let settings = settings.borrow();
             if watch::should_show(message, &settings, account) {
                 if let Some(name) = &message.from_name {
-                    shown_names.borrow_mut().record(&view::clean(name), &message.from);
+                    shown_names.borrow_mut().record(&view::clean_name(name), &message.from);
                 }
                 *reply_to.borrow_mut() = Some(watch::reply_target(message, &settings, account));
                 let line = view::inbox_line_styled(message, &settings, account, style);
@@ -989,10 +1015,19 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Removal, notice, outgoing_message, removal_summary, save_acceptance, save_friend, save_group, save_ignored};
+    use std::cell::RefCell;
+
+    use super::{
+        Removal, Window, chat_input, notice, outgoing_message, refuse_own_address, removal_summary, remove,
+        save_acceptance, save_friend, save_group, save_ignored, send,
+    };
+    use crate::carrier::Carrier;
+    use crate::cloud::tests::{cloud, database, run};
     use crate::config::Settings;
     use crate::message::{self, ChatMessage};
-    use crate::{chat, contacts, view, watch};
+    use crate::style::Style;
+    use crate::testing::{FakeFirebase, Reply};
+    use crate::{chat, console, contacts, view, watch};
 
     /// Returns a settings-file path inside a fresh temporary folder.
     fn temp_config(name: &str) -> std::path::PathBuf {
@@ -1207,5 +1242,118 @@ mod tests {
             removal_summary("bob@example.com", Removal { app_password: false, firebase_sign_in: false, default_account: false }),
             vec!["Nothing was saved for bob@example.com; no changes made.".to_owned()]
         );
+    }
+
+    /// Runs `lines` through the chat window's handler for alice, against
+    /// `server`, and returns the settings and default reply afterwards.
+    async fn type_lines(server: &FakeFirebase, settings: Settings, path: &std::path::Path, lines: &[&str]) -> Settings {
+        let carrier = Carrier { cloud: Some(cloud(server)), gmail: None };
+        let settings = RefCell::new(settings);
+        let (requests, shown_names) = (RefCell::default(), RefCell::default());
+        let reply_to = RefCell::new(None);
+        let console = console::Console::plain();
+        let window = Window {
+            carrier: &carrier,
+            account: "alice@example.com",
+            settings: &settings,
+            requests: &requests,
+            shown_names: &shown_names,
+            reply_to: &reply_to,
+            path: Some(path),
+            console: &console,
+            style: Style::PLAIN,
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        for line in lines {
+            sender.send(line.to_string()).unwrap();
+        }
+        drop(sender);
+        chat_input(&window, &mut receiver).await;
+        settings.into_inner()
+    }
+
+    /// The texts of the messages the server was asked to store, in order.
+    fn stored(server: &FakeFirebase) -> Vec<String> {
+        let writes = server.database_requests().into_iter().filter(|request| request.method == "PATCH");
+        writes
+            .map(|write| {
+                let update: serde_json::Value = serde_json::from_str(&write.body).unwrap();
+                update.as_object().unwrap().values().next().unwrap()["body"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bad_lines_do_not_stop_the_window_or_reach_anyone() {
+        let path = temp_config("window");
+        let settings = two_friends(&path);
+        run(async {
+            let server = database(|_| Reply::ok("\"u2\"")).await;
+            let too_long = format!("bob {}", "x".repeat(4001));
+            let lines = [
+                "nobody hi", "/r too early", "/to nobody", "/group bob joel", "/add alice alice+x@example.com",
+                "/add bob", "/ignore bob@example.com", "/accept bob@example.com", too_long.as_str(), "bob", "/nonsense",
+                "bob still works", "/quit", "bob after quitting",
+            ];
+            let after = type_lines(&server, settings.clone(), &path, &lines).await;
+            assert_eq!(stored(&server), vec!["still works"]);
+            assert_eq!(after, settings, "nothing was saved");
+        });
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_send_keeps_the_window_open() {
+        let path = temp_config("window-fail");
+        let settings = two_friends(&path);
+        run(async {
+            let writes = std::sync::atomic::AtomicUsize::new(0);
+            let server = database(move |request| match request.method.as_str() {
+                "PATCH" if writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+                    Reply::Full(401, r#"{"error":"Permission denied"}"#.into())
+                }
+                _ => Reply::ok("\"u2\""),
+            })
+            .await;
+            type_lines(&server, settings, &path, &["/to bob", "one", "two"]).await;
+            assert_eq!(stored(&server), vec!["one", "two"], "the second is sent although the first was refused");
+        });
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_empty_message_is_refused_before_anything_is_opened() {
+        run(async {
+            for body in ["", "  ", "\n\t"] {
+                let error = send("alice@example.com", &Settings::default(), "bob@example.com", body).await.unwrap_err();
+                assert!(error.to_string().contains("empty"), "{error}");
+            }
+        });
+    }
+
+    #[test]
+    fn removing_names_changes_only_what_was_named() {
+        let path = temp_config("remove");
+        let mut settings = two_friends(&path);
+        save_group(&mut settings, "gang", "joel,bob", Some(&path)).unwrap();
+        let before = settings.clone();
+        for bad in ["nobody", "bo", "two words", "", "bob,joel", "bob@"] {
+            let _ = remove(bad, &mut settings, Some(&path));
+            assert_eq!(settings, before, "{bad:?}");
+        }
+        remove(" BOB ", &mut settings, Some(&path)).unwrap();
+        assert!(!settings.friends.contains_key("bob") && settings.friends.contains_key("joel"));
+        assert_eq!(settings.groups["gang"], vec!["joel".to_owned()]);
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn your_own_address_is_refused_in_every_form() {
+        for form in ["alice@example.com", "ALICE@Example.com", "alice+hermes@example.com", " alice@example.com "] {
+            assert!(refuse_own_address(form, "alice@example.com").is_err(), "{form:?}");
+        }
+        assert!(refuse_own_address("alice@example.net", "alice@example.com").is_ok());
     }
 }

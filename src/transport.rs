@@ -171,10 +171,15 @@ fn tls_connector() -> Result<TlsConnector> {
 /// provider. rustls 0.23.48 marks it deprecated because it offers no
 /// post-quantum key exchange; the aws-lc-rs provider adds that at the cost of
 /// those extra build tools.
-#[allow(deprecated)]
 pub fn tls_client_config() -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    tls_client_config_trusting(roots)
+}
+
+/// [`tls_client_config`] with the given root certificates instead.
+#[allow(deprecated)]
+pub fn tls_client_config_trusting(roots: RootCertStore) -> Result<ClientConfig> {
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     Ok(ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?

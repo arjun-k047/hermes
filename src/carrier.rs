@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::cloud::Cloud;
 use crate::config::{Settings, base_address};
@@ -72,8 +72,8 @@ impl Carrier {
     /// the recipient uses it and by Gmail otherwise.
     ///
     /// Recipients who cannot be reached either way are named in the error.
-    /// When both routes are used and one fails, the other may already have
-    /// delivered.
+    /// Firebase goes first; if Gmail then fails, the error says who already
+    /// has the message.
     pub async fn send(&self, message: &OutgoingMessage) -> Result<Delivery> {
         let mut on_firebase: Vec<(String, String)> = Vec::new();
         let mut by_mail: Vec<String> = Vec::new();
@@ -105,7 +105,13 @@ impl Carrier {
         if let Some(gmail) = &self.gmail
             && !by_mail.is_empty()
         {
-            gmail.send(&OutgoingMessage { to: by_mail.clone(), ..message.clone() }).await?;
+            let sent = gmail.send(&OutgoingMessage { to: by_mail.clone(), ..message.clone() }).await;
+            if !delivery.firebase.is_empty() {
+                let (reached, missed) = (delivery.firebase.join(", "), by_mail.join(", "));
+                sent.with_context(|| format!("delivered to {reached} on Hermes, but not to {missed} by Gmail"))?;
+            } else {
+                sent?;
+            }
             delivery.gmail = by_mail;
         }
         Ok(delivery)
@@ -120,6 +126,15 @@ impl Carrier {
                 cloud.accept_contact(&uid).await?;
                 Ok(true)
             }
+            None => Ok(false),
+        }
+    }
+
+    /// Withdraws that acceptance, so their messages are no longer let in.
+    /// Returns whether they were found on Firebase.
+    pub async fn revoke_contact(&self, address: &str) -> Result<bool> {
+        match &self.cloud {
+            Some(cloud) => cloud.revoke_contact(address).await,
             None => Ok(false),
         }
     }
@@ -199,6 +214,8 @@ fn timestamp(message: &ChatMessage) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloud::tests::{cloud, database, outgoing, run};
+    use crate::testing::{Reply, Request};
 
     fn at(date: Option<&str>, body: &str) -> ChatMessage {
         ChatMessage {
@@ -227,5 +244,89 @@ mod tests {
         assert_eq!(bodies, vec!["undated", "firebase, 09:59 UTC", "mail, 10:00 UTC", "firebase, 10:01 UTC"]);
         let last_two: Vec<String> = newest(messages, 2).into_iter().map(|message| message.body).collect();
         assert_eq!(last_two, vec!["mail, 10:00 UTC", "firebase, 10:01 UTC"]);
+    }
+
+    /// Answers address lookups: bob is `u2`, carol is `u3`, nobody else is known.
+    fn directory(request: &Request) -> Reply {
+        match request.path() {
+            "/emailToUid/bob@example,com.json" => Reply::ok("\"u2\""),
+            "/emailToUid/carol@example,com.json" => Reply::ok("\"u3\""),
+            _ => Reply::ok("null"),
+        }
+    }
+
+    fn to(addresses: &[&str]) -> OutgoingMessage {
+        OutgoingMessage { to: addresses.iter().map(|address| address.to_string()).collect(), ..outgoing("hi") }
+    }
+
+    #[test]
+    fn each_recipient_gets_one_copy_under_their_own_id() {
+        run(async {
+            let server = database(directory).await;
+            let carrier = Carrier { cloud: Some(cloud(&server)), gmail: None };
+            let delivery = carrier.send(&to(&["bob+hermes@example.com", "carol+hermes@example.com"])).await.unwrap();
+            assert_eq!(delivery.firebase, vec!["bob+hermes@example.com", "carol+hermes@example.com"]);
+            assert!(delivery.gmail.is_empty());
+            let write = server.database_requests().pop().unwrap();
+            assert_eq!((write.method.as_str(), write.path()), ("PATCH", "/.json"));
+            let update: serde_json::Value = serde_json::from_str(&write.body).unwrap();
+            let folders: Vec<&str> = update.as_object().unwrap().keys().map(|path| path.rsplit_once('/').unwrap().0).collect();
+            assert_eq!(folders, vec!["inbox/u2", "inbox/u3", "sent/u1"]);
+            for message in update.as_object().unwrap().values() {
+                assert_eq!(message["from"], "u1", "the signed-in user, not the mail account");
+                assert_eq!(message["to"], serde_json::json!(["bob@example.com", "carol@example.com"]));
+            }
+        });
+    }
+
+    #[test]
+    fn nothing_is_sent_when_one_recipient_cannot_be_reached() {
+        run(async {
+            let server = database(directory).await;
+            let carrier = Carrier { cloud: Some(cloud(&server)), gmail: None };
+            let error = carrier.send(&to(&["bob@example.com", "dave@example.com"])).await.unwrap_err().to_string();
+            assert!(error.contains("dave@example.com is not on Hermes"), "{error}");
+            assert!(server.database_requests().iter().all(|request| request.method == "GET"), "bob got no copy");
+        });
+    }
+
+    #[test]
+    fn a_failed_lookup_is_an_error_and_not_a_missing_friend() {
+        run(async {
+            let server = database(|_| Reply::Full(500, String::new())).await;
+            let carrier = Carrier { cloud: Some(cloud(&server)), gmail: None };
+            let error = carrier.send(&to(&["bob@example.com"])).await.unwrap_err().to_string();
+            assert!(error.contains("500") && !error.contains("not on Hermes"), "{error}");
+            assert!(carrier.accept_contact("bob@example.com").await.is_err());
+        });
+    }
+
+    #[test]
+    fn only_invitations_count_as_invitations() {
+        run(async {
+            let server = database(|request| {
+                if !request.path().starts_with("/inbox/") {
+                    return Reply::ok("null");
+                }
+                let message = |kind: &str| {
+                    serde_json::json!({ "from": "u9", "fromEmail": "mallory@example.net", "to": [], "body": kind, "sentAt": 1, "kind": kind })
+                };
+                Reply::ok(serde_json::json!({ "-Na": message("chat"), "-Nb": message("invite"), "-Nc": message("INVITED") }))
+            })
+            .await;
+            let carrier = Carrier { cloud: Some(cloud(&server)), gmail: None };
+            let found = carrier.invitations(50).await.unwrap();
+            assert_eq!(found.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(), vec!["invite"]);
+        });
+    }
+
+    #[test]
+    fn damaged_dates_sort_first_and_never_panic() {
+        let messages = ["2026-12-17T10:00:00Z", "", "yesterday", "9999-99-99T99:99:99Z", "2026-12-17T10:00:00"]
+            .map(|date| at(Some(date), date))
+            .to_vec();
+        assert_eq!(newest(messages.clone(), 10).len(), 5);
+        assert!(newest(messages.clone(), 0).is_empty());
+        assert_eq!(newest(messages, 5)[0].body, "");
     }
 }

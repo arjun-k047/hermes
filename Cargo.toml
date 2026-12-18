@@ -33,5 +33,9 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
+# Tests talk to a local HTTPS server with a certificate made for the run.
+[dev-dependencies]
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"] }
+
 [profile.release]
 strip = true
