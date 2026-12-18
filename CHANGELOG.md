@@ -6,11 +6,16 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.6.0] - not released yet
+## [0.6.0] - 2026-12-18
 
-Publish the new rules in the Firebase console together with this version.
-Versions before 0.6 can still chat under them, but can no longer send
-invitations to people who have not accepted them yet.
+The database rules of this version are live. Versions before 0.6 can still chat
+under them, but can no longer send invitations to people who have not accepted
+them yet, so please update.
+
+### Added
+
+- A Linux build (x86_64, glibc 2.28 or later). It has not been tested on Linux
+  yet.
 
 ### Changed
 
@@ -38,10 +43,9 @@ invitations to people who have not accepted them yet.
 - A chat request that was accepted came back as a new request when the friend
   was removed later.
 
-## [0.5.2] - not released yet
+## [0.5.2] - 2026-12-18
 
-The new rules take effect when they are published in the Firebase console.
-Versions 0.5.0 and 0.5.1 keep working with them.
+Not released by itself; part of 0.6.0.
 
 ### Security
 
