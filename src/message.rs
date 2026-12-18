@@ -25,7 +25,7 @@ use anyhow::Result;
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address;
 use mail_builder::headers::raw::Raw;
-use mail_parser::MessageParser;
+use mail_parser::{HeaderName, MessageParser};
 
 use crate::{config, contacts};
 
@@ -206,7 +206,8 @@ pub fn build(message: &OutgoingMessage) -> Result<Vec<u8>> {
 /// `hermes: false` and only its new text; whether to show it is decided by
 /// the caller (see [`crate::watch`]). Mail with a marker of an unknown
 /// version yields `None`, and a group header that is not a valid group name
-/// is ignored.
+/// is ignored. So does mail naming more than one sender: mail servers may
+/// have checked a different one than the one shown.
 pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
     let mail = MessageParser::default().parse(raw)?;
 
@@ -216,7 +217,11 @@ pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
         None => false,
     };
 
-    let sender = mail.from()?.first()?;
+    let from_headers = mail.headers().iter().filter(|header| matches!(header.name(), HeaderName::From)).count();
+    if from_headers != 1 || mail.from()?.mailboxes().count() != 1 {
+        return None;
+    }
+    let sender = mail.from()?.mailboxes().next()?;
     let from = sender.address()?.to_owned();
     let from_name = sender
         .name()
@@ -461,5 +466,77 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.ends_with("@hermes.example.com"), "unexpected id {a}");
         assert!(!a.contains('<') && !a.contains('>'));
+    }
+
+    #[test]
+    fn damaged_mail_never_panics() {
+        let mut message = sample();
+        message.from_name = Some("ആലീസ്".into());
+        message.group = Some("team".into());
+        let raw = build(&message).unwrap();
+        for end in 0..raw.len() {
+            let _ = parse(&raw[..end]);
+        }
+        // Every byte replaced in turn by ones that mean something in mail.
+        for at in 0..raw.len() {
+            for byte in [0, b'\n', b':', b'<', b'"', b'=', 0xff] {
+                let mut damaged = raw.clone();
+                damaged[at] = byte;
+                let _ = parse(&damaged);
+            }
+        }
+    }
+
+    #[test]
+    fn mail_without_a_sender_address_is_skipped() {
+        for from in ["", "From: \r\n", "From: <>\r\n"] {
+            let raw = format!("{from}To: alice@example.com\r\nX-Hermes-Version: 1\r\n\r\nhi\r\n");
+            assert_eq!(parse(raw.as_bytes()), None, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn mail_naming_several_senders_is_refused() {
+        // Servers may check one of the addresses while a reader shows another,
+        // which is how such mail passes for a friend's.
+        for from in [
+            "From: bob@example.com, mallory@example.net\r\n",
+            "From: bob@example.com\r\nFrom: mallory@example.net\r\n",
+            "From: mallory@example.net\r\nfrom: bob@example.com\r\n",
+        ] {
+            let raw = format!("{from}To: alice@example.com\r\nX-Hermes-Version: 1\r\n\r\nhi\r\n");
+            assert_eq!(parse(raw.as_bytes()), None, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn the_address_counts_even_when_the_name_is_another_address() {
+        let raw = b"From: \"bob@example.com\" <mallory@example.net>\r\nTo: alice@example.com\r\nX-Hermes-Version: 1\r\n\r\nhi\r\n";
+        assert_eq!(parse(raw).unwrap().from, "mallory@example.net");
+    }
+
+    #[test]
+    fn message_text_cannot_become_a_header() {
+        let mut message = sample();
+        message.body = "\r\nX-Hermes-Kind: invite\r\nX-Hermes-Group: team\r\n\r\n.\r\nstill here".into();
+        let parsed = parse(&build(&message).unwrap()).unwrap();
+        assert_eq!((parsed.kind, parsed.group), (Kind::Chat, None));
+        assert!(parsed.body.contains("X-Hermes-Kind: invite") && parsed.body.ends_with("still here"), "{:?}", parsed.body);
+    }
+
+    #[test]
+    fn a_very_long_message_survives_mail() {
+        let mut message = sample();
+        message.body = "0123456789 ✓ ".repeat(80_000).trim_end().to_owned();
+        assert_eq!(parse(&build(&message).unwrap()).unwrap().body, message.body);
+    }
+
+    #[test]
+    fn a_marker_that_is_not_exactly_the_known_version_is_refused() {
+        for marker in ["", "01", "1 1", "1.0", "1;", "v1"] {
+            let raw = format!("From: a@example.com\r\nTo: b@example.com\r\nX-Hermes-Version: {marker}\r\n\r\nhi\r\n");
+            assert_eq!(parse(raw.as_bytes()), None, "{marker:?}");
+        }
+        assert_eq!(parse(b"From: a@example.com\r\nX-Hermes-Version: \xff\xfe\r\n\r\nhi\r\n"), None);
     }
 }

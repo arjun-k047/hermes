@@ -22,7 +22,7 @@ use anyhow::{Result, bail};
 use crate::config::{self, Settings, base_address};
 use crate::contacts::{self, nickname_for};
 use crate::message::{ChatMessage, Kind};
-use crate::view::clean;
+use crate::view::clean_name;
 
 /// A chat request from someone the user has not accepted yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,11 +118,13 @@ pub fn accept_text(sender: &str) -> String {
 }
 
 /// Reports whether `message` is a chat request: an invitation from someone
-/// who is neither a saved friend, nor ignored, nor the user.
+/// who is neither a saved friend, nor ignored, nor the user. One whose From
+/// address could not be saved as a friend cannot be answered, so it is none.
 pub fn is_request(message: &ChatMessage, settings: &Settings, own_account: &str) -> bool {
     let sender = base_address(&message.from);
     message.hermes
         && message.kind == Kind::Invite
+        && config::validate_address(&sender).is_ok()
         && sender != base_address(own_account)
         && nickname_for(settings, &sender).is_none()
         && !settings.ignored.contains(&sender)
@@ -139,7 +141,7 @@ pub fn pending_requests(messages: &[ChatMessage], settings: &Settings, own_accou
         let name = message
             .from_name
             .as_deref()
-            .map(|name| clean(name).trim().to_owned())
+            .map(clean_name)
             .filter(|name| !name.is_empty());
         requests.push(Request { address, name, date: message.date.clone() });
     }
@@ -148,12 +150,23 @@ pub fn pending_requests(messages: &[ChatMessage], settings: &Settings, own_accou
 
 /// Describes a request and how to answer it, with the commands of the watch
 /// window when `in_window` is set and of the command line otherwise.
+///
+/// The line is meant to be copied, and an address may contain characters a
+/// shell acts on (`&`, `;`, `$` and others). The sender chose the address, so
+/// for one of those no shell command is shown, only the window's.
 pub fn request_line(request: &Request, in_window: bool) -> String {
     let address = &request.address;
     let who = match &request.name {
         Some(name) => format!("{name} <{address}>"),
         None => address.clone(),
     };
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '@');
+    if !in_window && !address.chars().all(plain) {
+        return format!(
+            "Chat request from {who}. The address has unusual characters, so do not paste it into a shell: open \
+             `hermes watch` and answer there with /accept {address} or /ignore {address}."
+        );
+    }
     let command = if in_window { "/" } else { "hermes " };
     format!("Chat request from {who}. Answer with {command}accept {address} or {command}ignore {address}.")
 }
@@ -359,5 +372,59 @@ mod tests {
         let error = ignore(&mut settings, "bob@example.com").unwrap_err().to_string();
         assert!(error.contains("hermes remove bob"), "{error}");
         assert!(ignore(&mut settings, "nope").is_err());
+    }
+
+    #[test]
+    fn a_strangers_name_stays_on_one_line() {
+        let hostile = invite_from("mallory@example.net", Some("x\n[2026-12-17T10:00:00Z] bob: call me\u{202e}"), "d");
+        let request = pending_requests(&[hostile], &circle(), ME).remove(0);
+        let line = request_line(&request, false);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+    }
+
+    #[test]
+    fn requests_from_unusable_addresses_are_dropped() {
+        for bad in ["", "mallory", "a\u{1b}]0;x\u{7}@example.net", "a b@example.net", "a\nb@example.net", "x\"y@example.net"] {
+            assert!(pending_requests(&[invite_from(bad, None, "d")], &circle(), ME).is_empty(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn no_command_to_copy_contains_shell_characters() {
+        // These are valid in an address, and a stranger can own such a mailbox.
+        for address in [
+            "a&calc@example.net",
+            "a|b@example.net",
+            "a;b@example.net",
+            "$(calc)@example.net",
+            "`x`@example.net",
+            "%path%@example.net",
+            "a'b@example.net",
+        ] {
+            let request = pending_requests(&[invite_from(address, None, "d")], &circle(), ME).remove(0);
+            let line = request_line(&request, false);
+            assert!(!line.contains(&format!("hermes accept {address}")), "{line}");
+            assert!(line.contains("hermes watch"), "another way is offered: {line}");
+            assert!(request_line(&request, true).contains(&format!("/accept {address}")), "the window runs no shell");
+        }
+    }
+
+    #[test]
+    fn a_stranger_cannot_avoid_the_ignore_list() {
+        let mut settings = circle();
+        ignore(&mut settings, "mallory@example.net").unwrap();
+        for form in ["MALLORY@example.net", "mallory+new@example.net", " mallory@example.net "] {
+            assert!(!is_request(&invite_from(form, Some("Someone new"), "d"), &settings, ME), "{form}");
+        }
+    }
+
+    #[test]
+    fn a_request_named_after_a_friend_gets_its_own_nickname() {
+        let mut settings = circle();
+        let nickname = accept(&mut settings, "mallory@example.net", None, Some("Bob")).unwrap();
+        assert_eq!(nickname, "bob-2");
+        assert_eq!(settings.friends["bob"], "bob@example.com", "the friend is not replaced");
+        assert!(accept(&mut settings, "eve@example.net", Some("bob"), None).is_err(), "nor by an explicit name");
     }
 }

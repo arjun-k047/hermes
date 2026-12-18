@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::contacts;
+use crate::view::is_hidden;
+
 /// Gmail IMAP server (implicit TLS).
 pub const IMAP_HOST: &str = "imap.gmail.com";
 /// Gmail IMAP port for implicit TLS.
@@ -40,6 +43,9 @@ pub const FIREBASE_KEYRING_SERVICE: &str = "hermes-firebase";
 
 /// Plus-address tag that routes chat mail to the Hermes label.
 pub const PLUS_TAG: &str = "hermes";
+
+/// Longest address accepted, the limit for mail (and for the Firebase rules).
+pub const MAX_ADDRESS_LEN: usize = 254;
 
 /// Name of the settings file inside the Hermes configuration folder.
 const CONFIG_FILE: &str = "config.toml";
@@ -165,9 +171,47 @@ impl Settings {
 }
 
 impl Settings {
-    /// Parses settings from TOML text.
+    /// Parses settings from TOML text and checks what it holds.
+    ///
+    /// The file can be edited by hand, and its names and addresses end up in
+    /// mail headers, IMAP searches and the terminal, so they follow the same
+    /// rules as ones entered through a command.
     pub fn parse(contents: &str) -> Result<Settings> {
-        Ok(toml::from_str(contents)?)
+        toml::from_str::<Settings>(contents)?.checked()
+    }
+
+    /// Refuses unusable names and addresses, and brings the rest into the
+    /// form they are looked up by (lower case, without plus tags).
+    fn checked(mut self) -> Result<Settings> {
+        let mut friends = BTreeMap::new();
+        for (nickname, address) in &self.friends {
+            let entry = || format!("[friends] entry {nickname:?}");
+            let name = contacts::validate_nickname(nickname).with_context(entry)?;
+            validate_address(address).with_context(entry)?;
+            if friends.insert(name, address.clone()).is_some() {
+                bail!("[friends] has {nickname:?} twice; names differing only in case are the same");
+            }
+        }
+        self.friends = friends;
+        let mut groups = BTreeMap::new();
+        for (name, members) in &self.groups {
+            let entry = || format!("[groups] entry {name:?}");
+            let members = members.iter().map(|member| contacts::validate_nickname(member)).collect::<Result<Vec<_>>>();
+            let key = contacts::validate_nickname(name).with_context(entry)?;
+            if groups.insert(key, members.with_context(entry)?).is_some() {
+                bail!("[groups] has {name:?} twice; names differing only in case are the same");
+            }
+        }
+        self.groups = groups;
+        if let Some(name) = &self.name {
+            contacts::validate_display_name(name).context("name")?;
+        }
+        for (address, name) in &self.names {
+            contacts::validate_display_name(name).with_context(|| format!("[names] entry {address:?}"))?;
+        }
+        self.names = self.names.iter().map(|(address, name)| (base_address(address), name.clone())).collect();
+        self.ignored = self.ignored.iter().map(|address| base_address(address)).collect();
+        Ok(self)
     }
 
     /// Serialises the settings as TOML, starting with an explanatory comment.
@@ -186,21 +230,40 @@ impl Settings {
     }
 
     /// Writes the settings to `path`, creating its folder if needed.
+    ///
+    /// The text goes to a temporary file beside it, which then takes its
+    /// place, so an interrupted write cannot leave half a settings file.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
         }
-        fs::write(path, self.to_toml()?).with_context(|| format!("could not write {}", path.display()))
+        // A settings file that is a symbolic link stays one.
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let temporary = target.with_extension(format!("toml.{}.tmp", std::process::id()));
+        let contents = self.to_toml()?;
+        let written = fs::write(&temporary, contents).and_then(|()| {
+            if let Ok(existing) = fs::metadata(&target) {
+                fs::set_permissions(&temporary, existing.permissions())?;
+            }
+            fs::rename(&temporary, &target)
+        });
+        if written.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        written.with_context(|| format!("could not write {}", path.display()))
     }
 }
 
 /// Checks that `address` looks like a single mailbox address.
 ///
 /// This is a deliberately small sanity check, not a full RFC 5322 parser:
-/// the mail server remains the final authority on what it accepts.
+/// the mail server remains the final authority on what it accepts. Control
+/// and invisible characters are refused, as are addresses longer than mail
+/// allows or with nothing before the plus tag.
 pub fn validate_address(address: &str) -> Result<()> {
     if address.is_empty()
-        || address.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '<' | '>' | ','))
+        || address.len() > MAX_ADDRESS_LEN
+        || address.chars().any(|c| c.is_whitespace() || is_hidden(c) || matches!(c, '"' | '\\' | '<' | '>' | ','))
     {
         bail!("{address:?} is not a valid email address");
     }
@@ -209,10 +272,11 @@ pub fn validate_address(address: &str) -> Result<()> {
     };
     let domain_ok = !domain.is_empty()
         && !domain.contains('@')
+        && !domain.contains("..")
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.');
-    if local.is_empty() || !domain_ok {
+    if local.is_empty() || local.starts_with('+') || !domain_ok {
         bail!("{address:?} is not a valid email address");
     }
     Ok(())
@@ -234,8 +298,10 @@ pub fn plus_address(address: &str) -> Result<String> {
 /// Returns `address` with any `+tag` removed from its local part, in lower case.
 ///
 /// Used to recognise the same mailbox whether or not a plus tag was used.
+/// Only ASCII letters change case: some others, such as the Kelvin sign,
+/// lower-case to an ASCII letter, which would make two addresses one.
 pub fn base_address(address: &str) -> String {
-    let address = address.trim().to_lowercase();
+    let address = address.trim().to_ascii_lowercase();
     match address.split_once('@') {
         Some((local, domain)) => {
             let local = local.split_once('+').map_or(local, |(base, _)| base);
@@ -446,5 +512,90 @@ mod tests {
     #[test]
     fn plus_address_rejects_invalid_input() {
         assert!(plus_address("not-an-address").is_err());
+    }
+
+    #[test]
+    fn corrupt_settings_files_are_reported_and_left_alone() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join(CONFIG_FILE);
+        let utf16: Vec<u8> = "account = \"a@example.com\"".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let cases: [&[u8]; 8] = [
+            b"account = \"alice@exam",
+            b"account = 7",
+            b"friends = \"bob\"",
+            b"[friends]\nbob = [\"bob@example.com\"]",
+            b"[groups]\nteam = \"bob\"",
+            b"account = \"a@example.com\"\naccount = \"b@example.com\"",
+            b"\xff\xfe\x00binary",
+            &utf16,
+        ];
+        for contents in cases {
+            fs::write(&path, contents).unwrap();
+            let error = format!("{:#}", Settings::load(&path).unwrap_err());
+            assert!(error.contains("config.toml"), "the file is named: {error}");
+            assert_eq!(fs::read(&path).unwrap(), contents, "a file that cannot be read is not changed");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unusable_entries_in_the_settings_file_are_reported() {
+        for (text, named) in [
+            ("[friends]\nbob = \"not-an-address\"", "bob"),
+            ("[friends]\nbob = \"x\\\" ALL FROM \\\"@example.com\"", "bob"),
+            ("[friends]\nbob = \"a\\u001b[2J@example.com\"", "bob"),
+            ("[friends]\n\"two words\" = \"bob@example.com\"", "two words"),
+            ("[groups]\n\"a,b\" = [\"bob\"]", "a,b"),
+            ("name = \"Alice\\r\\nBcc: mallory@example.net\"", "name"),
+            ("[names]\n\"b@example.com\" = \"B\\u001b[2J\"", "b@example.com"),
+        ] {
+            let Err(error) = Settings::parse(text) else { panic!("{text} should be refused") };
+            let error = format!("{error:#}");
+            assert!(error.contains(named), "{text}: {error}");
+            assert!(!error.contains('\u{1b}'), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn hand_edited_names_and_ignored_addresses_still_match() {
+        let text = "ignored = [\"Mallory+x@Example.com\"]\n[friends]\nBob = \"bob@example.com\"\n\
+                    [names]\n\"B@Example.com\" = \"Bee\"";
+        let settings = Settings::parse(text).unwrap();
+        assert!(settings.ignored.contains("mallory@example.com"));
+        assert_eq!(settings.friends.get("bob").map(String::as_str), Some("bob@example.com"));
+        assert_eq!(settings.names.get("b@example.com").map(String::as_str), Some("Bee"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_accepted() {
+        // Windows PowerShell and older Notepad versions write one.
+        let settings = Settings::parse("\u{feff}account = \"a@example.com\"\n").unwrap();
+        assert_eq!(settings.account.as_deref(), Some("a@example.com"));
+    }
+
+    #[test]
+    fn a_failed_save_leaves_nothing_behind() {
+        let dir = temp_dir("failed-save");
+        let path = dir.join(CONFIG_FILE);
+        // A folder in the file's place cannot be replaced.
+        fs::create_dir_all(path.join("inside")).unwrap();
+        assert!(sample_settings().save(&path).is_err());
+        assert!(path.join("inside").is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file stays");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn addresses_that_only_look_alike_are_different_people() {
+        // The Kelvin sign (U+212A) lower-cases to an ordinary k.
+        for other in [
+            "mi\u{212a}e@example.com",
+            "mike@example.com.example.net",
+            "mike@examp1e.com",
+            "m\u{456}ke@example.com",
+            "xmike@example.com",
+        ] {
+            assert_ne!(base_address(other), "mike@example.com", "{other}");
+        }
     }
 }

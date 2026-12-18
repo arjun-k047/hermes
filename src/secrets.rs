@@ -125,4 +125,26 @@ mod tests {
         let entry = mock_entry("alice@example.com");
         assert!(store(&entry, "   ").is_err());
     }
+
+    #[test]
+    fn a_locked_keyring_is_an_error_not_a_missing_password() {
+        for action in ["load", "store", "remove"] {
+            let entry = mock_entry("alice@example.com");
+            let mock: &mock::MockCredential = entry.get_credential().downcast_ref().expect("mock credential");
+            mock.set_error(keyring::Error::NoStorageAccess("locked".into()));
+            let failed = match action {
+                "load" => load_optional(&entry).is_err(),
+                "store" => store(&entry, "abcdefghijklmnop").is_err(),
+                _ => remove(&entry).is_err(),
+            };
+            assert!(failed, "{action} should report a locked keyring");
+        }
+    }
+
+    #[test]
+    fn a_secret_that_is_not_text_is_an_error() {
+        let entry = mock_entry("alice@example.com");
+        entry.set_secret(&[0xff, 0xfe]).unwrap();
+        assert!(load_optional(&entry).is_err());
+    }
 }

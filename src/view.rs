@@ -2,31 +2,109 @@
 //!
 //! Names and message text come from other people's mail, so everything is
 //! passed through [`clean`] before printing: control characters, including
-//! the escape sequences a terminal would act on, are removed. Colour is added
+//! the escape sequences a terminal would act on, and invisible characters are
+//! removed. Names are kept to one short line and later lines of a message are
+//! indented, so no text can pass for a line of its own. Colour is added
 //! afterwards by the `_styled` functions, using [`Style`]; the plain
 //! functions give the same text without colour.
 
-use crate::config::{Settings, base_address};
-use crate::contacts::nickname_for;
+use crate::config::{MAX_ADDRESS_LEN, Settings, base_address};
+use crate::contacts::{MAX_DISPLAY_NAME_LEN, nickname_for};
 use crate::message::{ChatMessage, Kind};
 use crate::style::Style;
 
-/// Removes control characters from `text`, keeping line breaks and tabs.
+/// Longest message text shown, in characters. Messages through Firebase are
+/// at most 4000; only mail can be longer.
+const MAX_SHOWN_BODY: usize = 10_000;
+/// Put before every line of a message after its first.
+const CONTINUATION: &str = "    ";
+
+/// Reports whether `c` is a control character or an invisible one that could
+/// disguise text: direction marks and overrides, zero-width spaces and the
+/// byte-order mark. The joiners U+200C and U+200D are not among them, because
+/// Malayalam, Hindi and many emoji need them.
+pub fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
+        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
+}
+
+/// Removes hidden characters from `text` (see [`is_hidden`]), keeping tabs
+/// and turning every kind of line break into `\n`.
 pub fn clean(text: &str) -> String {
-    text.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}') { '\n' } else { c })
+        .filter(|&c| !is_hidden(c) || c == '\n' || c == '\t')
+        .collect()
+}
+
+/// [`clean`] for text that belongs on one line: breaks and runs of spaces
+/// become one space, and the result is cut to `limit` characters.
+fn clean_line(text: &str, limit: usize) -> String {
+    let line = clean(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= limit {
+        return line;
+    }
+    line.chars().take(limit).chain(['…']).collect()
+}
+
+/// A display name from someone else's message, ready to show. Empty when
+/// nothing visible is left.
+pub fn clean_name(name: &str) -> String {
+    clean_line(name, MAX_DISPLAY_NAME_LEN)
+}
+
+/// An address from someone else's message, ready to show.
+fn clean_address(address: &str) -> String {
+    clean_line(address, MAX_ADDRESS_LEN)
+}
+
+/// Message text, ready to show after a name: later lines are indented, so
+/// they cannot look like messages from someone else, and very long text is cut.
+fn clean_body(body: &str) -> String {
+    let body = clean(body);
+    let length = body.chars().count();
+    let mut shown: String = body.chars().take(MAX_SHOWN_BODY).collect();
+    if length > MAX_SHOWN_BODY {
+        shown.push_str(&format!("…\n(cut; {} more characters)", length - MAX_SHOWN_BODY));
+    }
+    shown.replace('\n', &format!("\n{CONTINUATION}"))
 }
 
 /// Returns how a sender is shown: their own nickname if the mail carries one,
 /// otherwise the user's nickname for that friend, otherwise the address.
+///
+/// A sender chooses their own nickname, so one that belongs to someone else
+/// here is followed by who the sender really is, as in `Carol (bob)`.
 pub fn sender_label(message: &ChatMessage, settings: &Settings) -> String {
-    let own_name = message
-        .from_name
-        .as_deref()
-        .map(|name| clean(name).trim().to_owned())
-        .filter(|name| !name.is_empty());
-    own_name
-        .or_else(|| nickname_for(settings, &message.from).map(str::to_owned))
-        .unwrap_or_else(|| clean(&message.from))
+    let known_as =
+        || nickname_for(settings, &message.from).map_or_else(|| clean_address(&message.from), str::to_owned);
+    let name = message.from_name.as_deref().map(clean_name).unwrap_or_default();
+    if name.is_empty() {
+        known_as()
+    } else if is_borrowed(&name, &message.from, settings) {
+        format!("{name} ({})", known_as())
+    } else {
+        name
+    }
+}
+
+/// Reports whether `name`, or a word in it, is the saved nickname of someone
+/// other than the sender `from`, a group, or the user, or is an address.
+fn is_borrowed(name: &str, from: &str, settings: &Settings) -> bool {
+    let sender = base_address(from);
+    let own_name = settings.own_name().map(str::to_lowercase);
+    let taken = |word: &str| {
+        word == "you"
+            || own_name.as_deref() == Some(word)
+            || settings.groups.contains_key(word)
+            || settings.friends.get(word).is_some_and(|address| base_address(address) != sender)
+    };
+    let name = name.to_lowercase();
+    name.contains('@')
+        || taken(&name)
+        || name.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.')).any(taken)
 }
 
 /// Describes a message sent to several people, or `None` for a one-to-one message.
@@ -51,7 +129,7 @@ pub fn group_label(message: &ChatMessage, settings: &Settings, own_account: &str
             if address == own {
                 "you".to_owned()
             } else {
-                nickname_for(settings, &address).map_or_else(|| clean(&address), str::to_owned)
+                nickname_for(settings, &address).map_or_else(|| clean_address(&address), str::to_owned)
             }
         })
         .collect();
@@ -90,7 +168,7 @@ pub fn inbox_line_styled(message: &ChatMessage, settings: &Settings, own_account
         Kind::Invite => return format!("{date} {sender} {}", style.muted("added you on Hermes.")),
         Kind::Accept => return format!("{date} {sender} {}", style.muted("accepted your invitation.")),
     }
-    let body = clean(&message.body);
+    let body = clean_body(&message.body);
     match group_label(message, settings, own_account) {
         Some(group) => format!("{date} {sender} {}: {body}", style.muted(&format!("({group})"))),
         None => format!("{date} {sender}: {body}"),
@@ -130,7 +208,7 @@ pub fn sent_line_styled(
         None => recipients
             .iter()
             .map(|address| {
-                nickname_for(settings, address).map_or_else(|| clean(&base_address(address)), str::to_owned)
+                nickname_for(settings, address).map_or_else(|| clean_address(&base_address(address)), str::to_owned)
             })
             .collect::<Vec<_>>()
             .join(", "),
@@ -140,7 +218,7 @@ pub fn sent_line_styled(
         style.muted(&format!("[{date}]")),
         style.own(&sender),
         style.friend(&target),
-        clean(body)
+        clean_body(body)
     )
 }
 
@@ -374,5 +452,74 @@ mod tests {
             inbox_line(&group, &settings(), "alice@example.com"),
             "[2026-12-17T10:00:00Z] bob (group team): hello"
         );
+    }
+
+    const ME: &str = "alice@example.com";
+
+    #[test]
+    fn a_sender_name_cannot_forge_another_line() {
+        let forged = "Bob: ok\n[2026-12-17T10:00:00Z] carol";
+        let mut mail = message("bob@example.com", Some(forged), &["alice+hermes@example.com"], None);
+        for kind in [Kind::Chat, Kind::Invite, Kind::Accept] {
+            mail.kind = kind;
+            let line = inbox_line(&mail, &settings(), ME);
+            assert_eq!(line.lines().count(), 1, "{kind:?}: {line}");
+        }
+    }
+
+    #[test]
+    fn a_message_cannot_forge_a_line_from_someone_else() {
+        let mut mail = message("bob@example.com", Some("Bob"), &["alice+hermes@example.com"], None);
+        for newline in ["\n", "\r\n", "\u{2028}", "\u{2029}", "\u{85}", "\u{b}", "\u{c}"] {
+            mail.body = format!("hi{newline}[2026-12-17T10:01:00Z] carol: send money");
+            let line = inbox_line(&mail, &settings(), ME);
+            assert!(!line.lines().skip(1).any(|line| line.starts_with('[')), "{newline:?}: {line}");
+            assert!(!line.contains(['\u{2028}', '\u{2029}', '\u{85}']), "{newline:?}: {line:?}");
+            assert!(line.contains("carol: send money"), "the text is still readable: {line}");
+        }
+    }
+
+    #[test]
+    fn invisible_and_direction_changing_characters_are_removed() {
+        for hidden in [
+            '\u{202e}', '\u{202a}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{61c}', '\u{200b}', '\u{2060}',
+            '\u{feff}', '\u{9b}', '\u{7f}',
+        ] {
+            assert_eq!(clean(&format!("bo{hidden}b")), "bob", "{hidden:?}");
+        }
+        // Joiners are part of ordinary Malayalam and Hindi text and of many emoji.
+        for kept in ["ന്\u{200d}", "क्\u{200c}ष", "👩\u{200d}💻"] {
+            assert_eq!(clean(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_friend_signing_as_someone_else_is_told_apart() {
+        let mut settings = settings();
+        settings.name = Some("Alice".into());
+        settings.groups.insert("team".into(), vec!["bob".into()]);
+        for borrowed in ["Carol", "carol", "c\u{200b}arol", "ALICE", "you", "team", "carol@example.com"] {
+            let mail = message("bob@example.com", Some(borrowed), &["alice+hermes@example.com"], None);
+            let label = sender_label(&mail, &settings);
+            assert!(label.ends_with("(bob)"), "bob signing as {borrowed:?} is shown as {label}");
+        }
+        let own = message("bob@example.com", Some("BOB"), &["alice+hermes@example.com"], None);
+        assert_eq!(sender_label(&own, &settings), "BOB", "their own nickname is theirs to use");
+    }
+
+    #[test]
+    fn oversized_names_and_messages_are_cut() {
+        let mut mail = message("bob@example.com", Some(&"B".repeat(100_000)), &["alice+hermes@example.com"], None);
+        mail.body = "✓".repeat(1_000_000);
+        let line = inbox_line(&mail, &settings(), ME);
+        assert!(line.chars().count() < 12_000, "{} characters", line.chars().count());
+        assert!(line.contains("cut"), "the reader is told");
+    }
+
+    #[test]
+    fn a_hostile_recipient_list_is_cleaned() {
+        let mail = message("bob@example.com", None, &["alice@example.com", "x\u{1b}]0;title\u{7}\ny@example.com"], None);
+        let line = inbox_line(&mail, &settings(), ME);
+        assert!(!line.contains(['\u{1b}', '\u{7}', '\n']), "{line:?}");
     }
 }

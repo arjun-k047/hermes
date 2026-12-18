@@ -10,11 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, bail};
 
 use crate::config::{self, Settings};
+use crate::view::is_hidden;
 
 /// Longest accepted friend or group name.
 pub const MAX_NICKNAME_LEN: usize = 32;
 /// Longest accepted display name for the user's own nickname.
-const MAX_DISPLAY_NAME_LEN: usize = 40;
+pub const MAX_DISPLAY_NAME_LEN: usize = 40;
 
 /// Recipients of one outgoing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +53,7 @@ pub fn validate_display_name(name: &str) -> Result<String> {
     if name.chars().count() > MAX_DISPLAY_NAME_LEN {
         bail!("the nickname is longer than {MAX_DISPLAY_NAME_LEN} characters");
     }
-    if name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '\\')) {
+    if name.chars().any(|c| is_hidden(c) || matches!(c, '<' | '>' | '"' | '\\')) {
         bail!("the nickname may not contain control characters or < > \" \\");
     }
     Ok(name.to_owned())
@@ -430,5 +431,71 @@ mod tests {
         assert_eq!(nickname_for(&settings, "Bob@Example.com"), Some("bob"));
         assert_eq!(nickname_for(&settings, "bob+hermes@example.com"), Some("bob"));
         assert_eq!(nickname_for(&settings, "dave@example.com"), None);
+    }
+
+    #[test]
+    fn hostile_addresses_are_not_saved() {
+        let mut settings = Settings::default();
+        for bad in [
+            "a\u{0}b@example.com",
+            "a\u{1b}[2J@example.com",
+            "a\u{7}@example.com",
+            "bob\u{202e}@example.com",
+            "bob\u{200b}@example.com",
+            "bob@example..com",
+            "+tag@example.com",
+            "x\" OR ALL FROM \"y@example.com",
+            &format!("{}@example.com", "x".repeat(300)),
+        ] {
+            assert!(add_friend(&mut settings, "bob", bad).is_err(), "should reject {bad:?}");
+            assert!(resolve_recipients(&settings, bad).is_err(), "should not send to {bad:?}");
+        }
+        assert!(settings.friends.is_empty());
+    }
+
+    #[test]
+    fn one_bad_recipient_refuses_the_whole_list() {
+        let settings = settings_with_friends();
+        for spec in ["bob,nobody", "bob,x@", "nobody,carol", "bob,@", "bob;carol", "bob carol"] {
+            assert!(resolve_recipients(&settings, spec).is_err(), "{spec:?}");
+        }
+        assert_eq!(resolve_recipients(&settings, ",,bob,,").unwrap().addresses.len(), 1, "empty entries are nothing");
+    }
+
+    #[test]
+    fn a_group_naming_a_missing_friend_is_an_error() {
+        let mut settings = settings_with_friends();
+        settings.groups.insert("team".into(), vec!["bob".into(), "ghost".into()]);
+        let error = resolve_recipients(&settings, "team").unwrap_err().to_string();
+        assert!(error.contains("ghost"), "{error}");
+    }
+
+    #[test]
+    fn a_friend_cannot_take_over_anothers_nickname() {
+        let mut settings = settings_with_friends();
+        set_group(&mut settings, "team", "bob,carol").unwrap();
+        // Bob signs as Carol, as the group, and as Carol's address.
+        let names =
+            shown(&[("Carol", "bob@example.com"), ("TEAM", "bob@example.com"), ("carol@example.com", "bob@example.com")]);
+        for spec in ["carol", "CAROL", "team", "bob,carol"] {
+            assert!(resolve_recipients_with(&settings, spec, &names).is_err(), "{spec} is not guessed");
+        }
+        assert_eq!(
+            resolve_recipients_with(&settings, "carol@example.com", &names).unwrap().addresses,
+            vec!["carol+hermes@example.com".to_owned()],
+            "an address always means itself"
+        );
+    }
+
+    #[test]
+    fn a_shared_name_stays_refused_in_a_list_and_after_repeats() {
+        let names = shown(&[("Sam", "a@example.com"), ("Sam", "a+hermes@example.com")]);
+        assert!(resolve_recipients_with(&Settings::default(), "sam", &names).is_ok(), "one person, two forms of the address");
+        let mut two = names.clone();
+        two.record("SAM", "b@example.com");
+        two.record("sam", "a@example.com");
+        for spec in ["sam", "bob@example.com,Sam"] {
+            assert!(resolve_recipients_with(&Settings::default(), spec, &two).is_err(), "{spec}");
+        }
     }
 }

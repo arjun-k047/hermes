@@ -289,4 +289,28 @@ mod tests {
             assert!(help.contains(needle), "help should mention {needle}");
         }
     }
+
+    #[test]
+    fn odd_lines_never_panic_or_send_an_empty_message() {
+        let pieces = ["", " ", "/", "@", ",", "/to", "/r", "bob", "ആര്യ", "\u{0}", "\u{1b}[A", "\t", "a@b.c", "\u{a0}"];
+        for first in pieces {
+            for second in pieces {
+                for third in pieces {
+                    for target in [None, Some("bob")] {
+                        let line = format!("{first}{second} {third}");
+                        if let Input::Send { to, body } = parse_line(&line, target) {
+                            assert!(!to.trim().is_empty() && !body.trim().is_empty(), "{line:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mistyped_command_is_not_sent_as_a_message() {
+        for line in ["/qiut", "/ignroe x@example.com", "/ hello", "//", "/accept@example.com"] {
+            assert!(matches!(parse_line(line, Some("gang")), Input::Problem(_)), "{line:?}");
+        }
+    }
 }

@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use crate::config::{Settings, base_address};
+use crate::config::{Settings, base_address, validate_address};
 use crate::contacts::nickname_for;
 use crate::message::{ChatMessage, HERMES_HEADER, HERMES_VERSION};
 
@@ -131,19 +131,26 @@ pub fn shown_in_inbox(message: &ChatMessage, settings: &Settings, own_account: &
 /// The recipients `/r` answers for a message shown in the chat window.
 ///
 /// A message to a group saved here under the same name is answered to that
-/// group. Any other message to several people is answered to its sender and
-/// every other recipient, so the whole conversation sees the answer. A
-/// one-to-one message is answered to its sender.
+/// group, if the sender is in it; otherwise the answer would miss them. Any
+/// other message to several people is answered to its sender and every other
+/// recipient, so the whole conversation sees the answer. A one-to-one message
+/// is answered to its sender.
+///
+/// On Firebase the recipient list is whatever the sender wrote, so entries
+/// that are not addresses are left out: they could otherwise be read as a
+/// nickname, a group or several recipients.
 pub fn reply_target(message: &ChatMessage, settings: &Settings, own_account: &str) -> String {
+    let sender_nickname = nickname_for(settings, &message.from);
     if let Some(group) = &message.group
-        && settings.groups.contains_key(group)
+        && let Some(members) = settings.groups.get(group)
+        && members.iter().any(|member| Some(member.as_str()) == sender_nickname)
     {
         return group.clone();
     }
     let own = base_address(own_account);
     let mut addresses: Vec<String> = vec![base_address(&message.from)];
     for address in message.to.iter().map(|address| base_address(address)) {
-        if address != own && !addresses.contains(&address) {
+        if address != own && !addresses.contains(&address) && validate_address(&address).is_ok() {
             addresses.push(address);
         }
     }
@@ -320,7 +327,9 @@ mod tests {
 
         let mut team = several.clone();
         team.group = Some("team".into());
-        assert_eq!(reply_target(&team, &circle(), ME), "team", "a group saved under the same name");
+        let mut with_bob = circle();
+        with_bob.groups.insert("team".into(), vec!["bob".into(), "carol".into()]);
+        assert_eq!(reply_target(&team, &with_bob, ME), "team", "a group saved under the same name");
         team.group = Some("unknown".into());
         assert_eq!(reply_target(&team, &circle(), ME), "bob@example.com,carol@example.com");
     }
@@ -329,5 +338,40 @@ mod tests {
     fn notification_rings_the_bell_only_when_asked() {
         assert_eq!(notification("[t] bob: hi", true), "[t] bob: hi\u{7}");
         assert_eq!(notification("[t] bob: hi", false), "[t] bob: hi");
+    }
+
+    #[test]
+    fn a_reply_goes_only_to_addresses_in_the_message() {
+        // On Firebase the recipient list is text chosen by the sender. Without
+        // checks, "carol" would be looked up as a nickname, "team" as a group,
+        // and a comma would add another recipient.
+        let mut mail = from("bob@example.com");
+        mail.to = [ME, "carol", "team", "x@example.net,mallory@example.net", "", "y\n@example.net"].map(str::to_owned).to_vec();
+        assert_eq!(reply_target(&mail, &circle(), ME), "bob@example.com");
+    }
+
+    #[test]
+    fn a_group_reply_always_includes_the_writer() {
+        // Bob uses a group name that here stands for people without him.
+        let mut mail = from("bob@example.com");
+        mail.group = Some("team".into());
+        assert_eq!(reply_target(&mail, &circle(), ME), "bob@example.com");
+    }
+
+    #[test]
+    fn look_alike_senders_are_not_friends() {
+        let mut circle = circle();
+        circle.friends.insert("mike".into(), "mike@example.com".into());
+        for spoof in [
+            "mi\u{212a}e@example.com",
+            "mike@example.com.example.net",
+            "mike@example.com@example.net",
+            "mike",
+            "<mike@example.com>",
+            "mike@example.com\u{0}",
+        ] {
+            assert!(!should_show(&from(spoof), &circle, ME), "{spoof:?}");
+            assert!(!shown_in_inbox(&from(spoof), &circle, ME), "{spoof:?}");
+        }
     }
 }
