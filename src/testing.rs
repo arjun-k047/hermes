@@ -45,6 +45,8 @@ impl Request {
 pub enum Reply {
     /// A complete reply.
     Full(u16, String),
+    /// A successful reply with this `Date` header.
+    Dated(&'static str, String),
     /// A reply that promises more than it sends before the connection closes.
     CutOff(String),
     /// The connection closes without a reply.
@@ -102,6 +104,10 @@ impl FakeFirebase {
                 let text = match reply {
                     Reply::Full(status, body) => {
                         format!("HTTP/1.1 {status} Test\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+                    }
+                    Reply::Dated(date, body) => {
+                        let length = body.len();
+                        format!("HTTP/1.1 200 OK\r\nconnection: close\r\ndate: {date}\r\ncontent-length: {length}\r\n\r\n{body}")
                     }
                     Reply::CutOff(body) => {
                         format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len() + 100)

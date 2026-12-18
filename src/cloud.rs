@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use keyring::Entry;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, DATE};
 use reqwest::{Client, ClientBuilder, Method, StatusCode};
 use serde_json::{Value, json};
 use tokio_rustls::rustls::ClientConfig;
@@ -46,6 +46,8 @@ const STREAM_SILENCE: Duration = Duration::from_secs(90);
 const TOKEN_MARGIN: Duration = Duration::from_secs(120);
 /// Longest an ID token is taken to be valid, whatever the reply says.
 const LONGEST_TOKEN_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Difference between two clocks that is not corrected, in milliseconds.
+const CLOCK_TOLERANCE: i64 = 3000;
 /// Messages collected, or deleted, with one request.
 const PAGE: usize = 200;
 /// Name shown for the Firebase inbox in the watch window.
@@ -173,6 +175,8 @@ struct Session {
     /// The user ID, as reported with the last ID token. Taken from the token
     /// rather than from settings, so it always belongs to the signed-in user.
     uid: Option<String>,
+    /// How far this computer's clock is behind the server's, in milliseconds.
+    clock_behind: i64,
 }
 
 /// A signed-in client of the Hermes Realtime Database.
@@ -206,7 +210,7 @@ impl Cloud {
             config,
             account: base_address(account),
             token_entry,
-            session: Mutex::new(Session { refresh_token, id_token: None, uid: None }),
+            session: Mutex::new(Session { refresh_token, id_token: None, uid: None, clock_behind: 0 }),
             history: Mutex::new(history),
         }))
     }
@@ -281,6 +285,8 @@ impl Cloud {
             }
             let response = request.send().await.map_err(without_url).context("could not reach the Hermes database")?;
             let status = response.status();
+            let date = response.headers().get(DATE).and_then(|date| date.to_str().ok());
+            self.session.lock().expect("session lock").clock_behind = clock_behind(date, now_millis() as i64);
             let text =
                 response.text().await.map_err(without_url).context("could not read the reply of the Hermes database")?;
             if status.is_success() {
@@ -386,18 +392,17 @@ impl Cloud {
         let mut envelope = self.envelope(message, uid.clone());
         let id = new_push_id();
         let update = firebase::fan_out(&envelope, &id, recipient_uids);
-        let written = match self.request(Method::PATCH, "", None, Some(&update)).await {
+        let started = now_millis() as i64;
+        match self.request(Method::PATCH, "", None, Some(&update)).await {
             // The rules give no reason, and this is the usual one.
             Err(error) if message.kind == Kind::Invite && error.to_string().contains("Permission denied") => {
                 return Err(error.context(
                     "the invitation was not accepted; one from you is probably still waiting for their answer",
                 ));
             }
-            written => written?,
-        };
-        // The reply repeats what was written, with the server's time.
-        let time = written.as_object().and_then(|written| written.values().next()?["sentAt"].as_i64());
-        envelope.sent_at = time.unwrap_or(now_millis() as i64);
+            written => drop(written?),
+        }
+        envelope.sent_at = started + self.session.lock().expect("session lock").clock_behind;
         if let Err(error) = self.history().save(&self.account, &uid, &[(id, envelope)]) {
             // Reported as an error, it would be sent again.
             eprintln!("warning: the message was sent, but your copy of it could not be saved: {error:#}");
@@ -616,6 +621,15 @@ fn database_error(body: &str) -> String {
         .unwrap_or_else(|| body.trim().chars().take(200).collect())
 }
 
+/// How far `now`, this computer's time, is behind the server's, whose reply
+/// carried `date`. That has whole seconds and took a moment to arrive, so
+/// small differences count as none.
+fn clock_behind(date: Option<&str>, now: i64) -> i64 {
+    let server = date.and_then(mail_parser::DateTime::parse_rfc822).filter(mail_parser::DateTime::is_valid);
+    let behind = server.map_or(0, |server| server.to_timestamp() * 1000 - now);
+    if behind.abs() > CLOCK_TOLERANCE { behind } else { 0 }
+}
+
 /// Milliseconds since 1970, or 0 if the clock is before that.
 fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as u64).unwrap_or(0)
@@ -815,16 +829,64 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_sent_message_is_kept_here_with_the_servers_time() {
+    fn a_sent_message_gets_the_servers_time_even_when_this_clock_is_wrong() {
         run(async {
-            let server = database(|request| {
-                let mut written: Value = serde_json::from_str(&request.body).unwrap();
-                for message in written.as_object_mut().unwrap().values_mut() {
-                    message["sentAt"] = json!(1_797_500_000_000_i64);
+            // Firebase does not say which time it stored, only what time it is.
+            for (date, expected) in [
+                ("Fri, 18 Dec 2026 16:34:59 GMT", Some("2026-12-18T16:34:")),
+                ("Wed, 01 Jan 2070 00:00:30 GMT", Some("2070-01-01T00:00:")),
+                ("yesterday", None),
+                ("", None),
+            ] {
+                let server = database(move |_| Reply::Dated(date, "null".into())).await;
+                let cloud = cloud(&server);
+                cloud.send(&outgoing("hi"), &["u2".into()]).await.unwrap();
+                let kept = cloud.recent(1).unwrap().remove(0).date.unwrap();
+                match expected {
+                    Some(expected) => assert!(kept.starts_with(expected), "{date:?}: {kept}"),
+                    None => {
+                        let now = mail_parser::DateTime::from_timestamp(now_millis() as i64 / 1000).to_rfc3339();
+                        assert_eq!(kept[..15], now[..15], "{date:?}");
+                    }
                 }
-                Reply::ok(written)
+            }
+        });
+    }
+
+    #[test]
+    fn small_clock_differences_are_left_alone() {
+        let date = Some("Thu, 01 Jan 1970 00:01:00 GMT");
+        assert_eq!(clock_behind(date, 60_900), 0, "whole seconds only");
+        assert_eq!(clock_behind(date, 57_000), 0);
+        assert_eq!(clock_behind(date, 50_000), 10_000);
+        assert_eq!(clock_behind(date, 90_000), -30_000);
+        for bad in [None, Some(""), Some("soon"), Some("Fri, 99 Foo 2026 99:99:99 GMT")] {
+            assert_eq!(clock_behind(bad, 50_000), 0, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_sent_message_is_not_dated_after_a_slow_reply() {
+        run(async {
+            let arrived = std::sync::Arc::new(Mutex::new(0));
+            let noted = std::sync::Arc::clone(&arrived);
+            let server = database(move |_| {
+                *noted.lock().unwrap() = now_millis() as i64;
+                std::thread::sleep(Duration::from_millis(300));
+                Reply::ok("null")
             })
             .await;
+            let cloud = cloud(&server);
+            cloud.send(&outgoing("hi"), &["u2".into()]).await.unwrap();
+            let sent_at = cloud.history().sent_at_of_last();
+            assert!(sent_at <= *arrived.lock().unwrap(), "an answer to it could otherwise sort before it");
+        });
+    }
+
+    #[test]
+    fn sent_messages_are_kept_once_here_and_not_there() {
+        run(async {
+            let server = database(|request| Reply::ok(&request.body)).await;
             let cloud = cloud(&server);
             cloud.send(&outgoing("hi"), &["u2".into(), "u3".into()]).await.unwrap();
             let mut invite = outgoing("first");
@@ -833,7 +895,6 @@ pub(crate) mod tests {
             cloud.send(&invite, &["u5".into()]).await.unwrap();
             let kept = cloud.recent(20).unwrap();
             assert_eq!(kept.len(), 3, "one for each message, also for two invitations");
-            assert!(kept.iter().all(|message| message.date.as_deref() == Some("2026-12-17T09:33:20Z")));
             assert!(cloud.history().received_after("alice@example.com", 0).unwrap().0.is_empty());
             let writes: Vec<Value> =
                 server.database_requests().iter().map(|request| serde_json::from_str(&request.body).unwrap()).collect();
@@ -1014,7 +1075,7 @@ pub(crate) mod tests {
             config: test_config(),
             account: "alice@example.com".into(),
             token_entry: secrets::firebase_entry_for("alice@example.com").unwrap(),
-            session: Mutex::new(Session { refresh_token: "RT".into(), id_token: None, uid: None }),
+            session: Mutex::new(Session { refresh_token: "RT".into(), id_token: None, uid: None, clock_behind: 0 }),
             history: Mutex::new(History::in_memory()),
         }
     }

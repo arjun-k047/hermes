@@ -47,6 +47,11 @@ impl History {
         Self::prepare(Connection::open_in_memory().unwrap()).unwrap()
     }
 
+    #[cfg(test)]
+    pub fn sent_at_of_last(&self) -> i64 {
+        self.db.query_row("SELECT sent_at FROM messages ORDER BY number DESC LIMIT 1", [], |row| row.get(0)).unwrap()
+    }
+
     fn prepare(mut db: Connection) -> Result<Self> {
         db.busy_timeout(BUSY_TIMEOUT)?;
         // A message is deleted from Firebase as soon as it is saved, so saved
