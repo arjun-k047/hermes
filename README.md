@@ -208,13 +208,13 @@ HERMES_FIREBASE_API_KEY=<Web API key> HERMES_FIREBASE_DATABASE_URL=https://<proj
 
 Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
-- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`.
+- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes.
 
 Planned, in order. Security comes first, ranked by who could use the gap and what they would gain:
 
 | Version | What | Why at this place |
 |---|---|---|
-| 0.5.1 | The fixes listed as unreleased in the changelog, and stricter database rules: message IDs must have the form Hermes gives them, the time must be the server's own, and the recipient list is limited | Any stranger with an account can send an invitation, so these gaps are open to everyone today |
+| 0.5.2 | Stricter database rules: message IDs must have the form Hermes gives them, the time must be the server's own, and the recipient list is limited | Any stranger with an account can send an invitation, so these gaps are open to everyone; 0.5.1 stops the worst of them in the client |
 | 0.6 | Messages are deleted from the Realtime Database once delivered, and history is kept only on your computer. No sent copies in the database, and one waiting invitation per sender | The database now keeps every message as readable text; what is not stored cannot leak. The invitation limit stops strangers from flooding an inbox |
 | 0.7 | Hybrid post-quantum end-to-end encryption, so the database never holds readable text (details below) | Covers the time before delivery, and the project owner |
 | 0.8 | Sign-in and sender checks: sign out everywhere, the API key restricted to the calls Hermes makes, a longer minimum password, and a warning on mail whose sender Gmail could not verify | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |

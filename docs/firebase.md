@@ -63,7 +63,7 @@ multi-path update.
   known kind, a server time no later than now, and a body of at most 4000
   characters.
 
-Known gaps in the rules, to be closed with 0.5.1 and 0.6 (see the README
+Known gaps in the rules, to be closed with 0.5.2 and 0.6 (see the README
 roadmap). Until then the client defends itself where it can:
 
 - The sender chooses `$messageId` freely. An ID that sorts after every real
