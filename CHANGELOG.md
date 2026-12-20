@@ -6,9 +6,10 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
-The database rules of this version must be published before it is used: without
-them it cannot store a key, and sends no chat through Firebase. Versions before
-0.7 keep working under the new rules.
+The database rules of this version are live. Versions before 0.7 keep working
+under them. Someone who runs Hermes on a Firebase project of their own must
+publish them first: without them 0.7 cannot store a key, and sends no chat
+through Firebase.
 
 ### Added
 

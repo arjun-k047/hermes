@@ -147,7 +147,12 @@ time is accepted (`sentAt` must equal `now`).
 Those of 0.7 answered all 43 cases there as they should, on keys, encrypted
 messages and attempts by a stranger. The emulator does not know `\s` in a pattern,
 which Firebase itself accepts, so the script puts a range of characters in its
-place. They are **not published yet**. Before they are, check in the Playground, besides the list above:
+place. They were published on 20 December 2026. Two 0.6 clients, two 0.7 clients
+and one of each then chatted under them, also with a message of 3990 characters,
+and the database showed no text, group or nickname of an encrypted message.
+
+After changing the rules on keys or on the length of messages, check in the
+Playground, besides the list above:
 
 1. Signed in with a verified address, `/keys/<uid>` can be read for any uid and
    written only for one's own, and 1621 characters are refused.
