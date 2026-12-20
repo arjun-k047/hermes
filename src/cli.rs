@@ -46,6 +46,10 @@ pub enum Command {
         /// separated by commas (for example bob,carol). Addresses are sent to
         /// their +hermes form.
         to: String,
+        /// Send the message without encryption, for a friend whose Hermes is
+        /// older than 0.7 or who reads it in a mail app. Goes before the recipients.
+        #[arg(long)]
+        plain: bool,
         /// Message text. No quotes needed; everything after the recipients is sent.
         #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         message: Vec<String>,
@@ -103,6 +107,17 @@ pub enum Command {
     },
     /// List your saved friends and groups.
     Friends,
+    /// Compare a number with a friend to check that your messages are
+    /// encrypted for each other and nobody else.
+    Verify {
+        /// Friend nickname or address.
+        friend: String,
+    },
+    /// Move your encryption key to another computer, or replace it.
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
     /// Create or replace a named group of friends.
     Group {
         /// Group name, for example team.
@@ -127,6 +142,16 @@ pub enum Command {
         #[arg(value_name = "NAME_OR_ADDRESS")]
         target: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, Subcommand, PartialEq, Eq)]
+pub enum KeyAction {
+    /// Print your secret key, to use this account on another computer too.
+    Export,
+    /// Use the key printed by `hermes key export` on your other computer.
+    Import,
+    /// Make a new key. Friends are warned that it changed.
+    Reset,
 }
 
 impl Command {
@@ -170,7 +195,7 @@ mod tests {
     #[test]
     fn parses_send_with_unquoted_message() {
         let cli = parse(&["hermes", "send", "bob@example.com", "hello", "there"]);
-        assert_eq!(cli.command, Command::Send { to: "bob@example.com".into(), message: words("hello there") });
+        assert_eq!(cli.command, Command::Send { to: "bob@example.com".into(), plain: false, message: words("hello there") });
         if let Command::Send { message, .. } = &cli.command {
             assert_eq!(Command::message_text(message), "hello there");
         }
@@ -179,7 +204,24 @@ mod tests {
     #[test]
     fn send_accepts_comma_separated_recipients() {
         let cli = parse(&["hermes", "s", "bob,carol", "hello"]);
-        assert_eq!(cli.command, Command::Send { to: "bob,carol".into(), message: words("hello") });
+        assert_eq!(cli.command, Command::Send { to: "bob,carol".into(), plain: false, message: words("hello") });
+    }
+
+    #[test]
+    fn plain_counts_only_before_the_recipients() {
+        let cli = parse(&["hermes", "send", "--plain", "peter", "hello"]);
+        assert_eq!(cli.command, Command::Send { to: "peter".into(), plain: true, message: words("hello") });
+        let cli = parse(&["hermes", "send", "peter", "use", "--plain"]);
+        assert_eq!(cli.command, Command::Send { to: "peter".into(), plain: false, message: words("use --plain") });
+    }
+
+    #[test]
+    fn parses_key_commands() {
+        assert_eq!(parse(&["hermes", "verify", "peter"]).command, Command::Verify { friend: "peter".into() });
+        for (name, action) in [("export", KeyAction::Export), ("import", KeyAction::Import), ("reset", KeyAction::Reset)] {
+            assert_eq!(parse(&["hermes", "key", name]).command, Command::Key { action });
+        }
+        assert!(Cli::try_parse_from(["hermes", "key"]).is_err());
     }
 
     #[test]

@@ -175,6 +175,25 @@ impl History {
         Ok(())
     }
 
+    /// The messages of `account` that could not be opened, with their numbers
+    /// and IDs, oldest first.
+    pub fn locked(&self, account: &str) -> Result<Vec<(i64, String, Envelope)>> {
+        let mut query = self.db.prepare(
+            "SELECT number, id, message FROM messages WHERE account = ?1 AND json_valid(message)
+             AND json_extract(message, '$.protection') = 'locked' ORDER BY sent_at, number",
+        )?;
+        let rows = query.query_map([account], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)))?;
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|(number, id, text)| Some((number, id, serde_json::from_str(&text).ok()?))).collect())
+    }
+
+    /// Puts the opened form of a message in the place of the locked one.
+    pub fn unlock(&self, number: i64, opened: &Envelope) -> Result<()> {
+        let message = serde_json::to_string(opened)?;
+        self.db.execute("UPDATE messages SET message = ?1 WHERE number = ?2", params![message, number])?;
+        Ok(())
+    }
+
     /// The IDs of the invitations `account` has answered.
     pub fn answered(&self, account: &str) -> Result<Vec<String>> {
         let mut query = self.db.prepare("SELECT id FROM messages WHERE account = ?1 AND kind = ?2")?;
@@ -196,7 +215,7 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ChatMessage>> {
 
 /// Creates an empty file that only the user can read, if there is none.
 /// On Windows the user's configuration folder already sees to that.
-fn create_private(path: &Path) -> Result<()> {
+pub fn create_private(path: &Path) -> Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
@@ -224,6 +243,7 @@ mod tests {
             body: body.into(),
             sent_at,
             kind: "chat".into(),
+            protection: None,
         }
     }
 

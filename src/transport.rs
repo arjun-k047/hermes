@@ -21,6 +21,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::config::{FALLBACK_FOLDER, HERMES_FOLDER, IMAP_HOST, IMAP_PORT, SMTP_HOST, SMTP_PORT};
+use crate::keys::Keys;
 use crate::message::{self, ChatMessage, OutgoingMessage};
 use crate::watch::{self, Backoff, WatchEvent};
 
@@ -51,6 +52,8 @@ pub trait Transport {
 pub struct GmailTransport {
     account: String,
     password: String,
+    /// Encrypts and decrypts the mails.
+    pub keys: Arc<Keys>,
 }
 
 /// Why an IMAP session could not be opened.
@@ -70,8 +73,8 @@ impl From<OpenError> for anyhow::Error {
 }
 
 impl GmailTransport {
-    pub fn new(account: &str, password: String) -> Self {
-        Self { account: account.to_owned(), password }
+    pub fn new(account: &str, password: String, keys: Arc<Keys>) -> Self {
+        Self { account: account.to_owned(), password, keys }
     }
 
     /// Connects to the IMAP server over TLS and logs in.
@@ -135,7 +138,7 @@ impl GmailTransport {
             let found = search_uids(&mut session, &watch::search_query(after, &criteria())).await?;
             let uids = watch::new_uids(found, after);
             for (_, message) in fetch_messages(&mut session, &uids).await? {
-                on_event(WatchEvent::Message(&message));
+                on_event(WatchEvent::Message(&self.keys.open_mail(message)?));
             }
             if let Some(&newest) = uids.last() {
                 after = newest;
@@ -250,7 +253,7 @@ async fn fetch_messages(session: &mut ImapSession, uids: &[u32]) -> Result<Vec<(
 
 impl Transport for GmailTransport {
     async fn send(&self, message: &OutgoingMessage) -> Result<()> {
-        let raw = message::build(message)?;
+        let raw = message::build(&self.keys.seal_mail(message)?)?;
         // One envelope lists every recipient, so all of them receive the same mail.
         let recipients = message
             .to
@@ -278,7 +281,7 @@ impl Transport for GmailTransport {
         let messages = fetch_messages(&mut session, wanted).await?;
         // Logging out is a courtesy; a failure here does not affect the result.
         let _ = session.logout().await;
-        Ok(messages.into_iter().map(|(_, message)| message).collect())
+        messages.into_iter().map(|(_, message)| self.keys.open_mail(message)).collect()
     }
 
     async fn watch(&self, criteria: &dyn Fn() -> String, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {

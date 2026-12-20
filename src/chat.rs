@@ -37,6 +37,11 @@ pub enum Input {
     Ignore(String),
     /// Send `body` to the recipients in `to`.
     Send { to: String, body: String },
+    /// Send `body` without encryption, as `hermes send --plain` does.
+    SendPlain { to: String, body: String },
+    /// Show the safety number for a friend, as `hermes verify` does, or
+    /// confirm the one shown.
+    Verify { friend: String, confirmed: bool },
     /// Send `body` to whoever wrote the last message shown.
     Reply(String),
     /// The line could not be used; the text explains why.
@@ -89,6 +94,17 @@ fn parse_command(command: &str) -> Input {
         "friends" => Input::ListFriends,
         "r" | "reply" if rest.is_empty() => Input::Problem("use /r <message> to answer the last message".to_owned()),
         "r" | "reply" => Input::Reply(rest.to_owned()),
+        "plain" => match split_recipients(rest) {
+            Some((to, body)) => Input::SendPlain { to: to.to_owned(), body: body.to_owned() },
+            None => Input::Problem("use /plain <recipients> <message> to send without encryption".to_owned()),
+        },
+        "verify" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [friend] => Input::Verify { friend: (*friend).to_owned(), confirmed: false },
+            [friend, yes] if yes.eq_ignore_ascii_case("yes") => {
+                Input::Verify { friend: (*friend).to_owned(), confirmed: true }
+            }
+            _ => Input::Problem("use /verify <friend> to see the safety number, then /verify <friend> yes".to_owned()),
+        },
         "group" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             [name, members] => Input::SetGroup { name: (*name).to_owned(), members: (*members).to_owned() },
             _ => Input::Problem(
@@ -130,6 +146,8 @@ pub fn help_lines() -> Vec<&'static str> {
         "  /add <nickname> <address>  save a friend; they count for incoming messages and as a recipient right away",
         "  /group <name> <nick1,nick2>  create or replace a group; `<name> <message>` then sends one mail to all",
         "  /r <message>             answer whoever wrote the last message (the whole group for a group message)",
+        "  /verify <friend>         show the number to compare with a friend; /verify <friend> yes confirms it",
+        "  /plain <recipients> <message>  send without encryption, e.g. to a friend with an older Hermes",
         "  /friends                 list your friends and groups",
         "  /accept <address> [nickname]  accept a chat request; the sender is saved as a friend",
         "  /ignore <address>        hide chat requests from that address",
@@ -283,9 +301,21 @@ mod tests {
     }
 
     #[test]
+    fn verify_and_plain_take_what_they_need() {
+        let verify = |confirmed| Input::Verify { friend: "peter".into(), confirmed };
+        assert_eq!(parse_line("/verify peter", None), verify(false));
+        assert_eq!(parse_line("/VERIFY peter YES", Some("gang")), verify(true));
+        let plain = Input::SendPlain { to: "peter,clark".into(), body: "see you".into() };
+        assert_eq!(parse_line("/plain peter,clark see you", Some("gang")), plain);
+        for wrong in ["/verify", "/verify peter no", "/verify peter yes please", "/plain", "/plain peter"] {
+            assert!(matches!(parse_line(wrong, Some("gang")), Input::Problem(_)), "{wrong:?}");
+        }
+    }
+
+    #[test]
     fn help_mentions_every_command() {
         let help = help_lines().join("\n");
-        for needle in ["/to", "/add", "/group", "/friends", "/accept", "/ignore", "/r ", "/help", "/quit", "@", "Ctrl+C"] {
+        for needle in ["/verify", "/plain","/to", "/add", "/group", "/friends", "/accept", "/ignore", "/r ", "/help", "/quit", "@", "Ctrl+C"] {
             assert!(help.contains(needle), "help should mention {needle}");
         }
     }

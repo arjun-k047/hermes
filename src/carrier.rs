@@ -5,8 +5,10 @@
 //! whichever are set up and routes every message: recipients who use Hermes
 //! on Firebase get it there, everyone else by Gmail. Reading and watching
 //! combine both, so the rest of Hermes sees one stream of chat messages.
+//! Chat is encrypted on both routes; see [`crate::keys`].
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
@@ -15,7 +17,9 @@ use crate::config::{Settings, base_address};
 use crate::contacts;
 use crate::firebase;
 use crate::invite::{Request, pending_requests};
-use crate::message::{ChatMessage, OutgoingMessage};
+use crate::keys::{KEYS_FILE, Keys};
+use crate::message::{ChatMessage, Kind, OutgoingMessage};
+use crate::seal::{self, Identity, PublicKeys};
 use crate::secrets;
 use crate::transport::{GmailTransport, Transport};
 use crate::watch::WatchEvent;
@@ -35,11 +39,33 @@ pub struct Delivery {
     pub gmail: Vec<String>,
 }
 
+/// What two people compare to check each other's keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Safety {
+    /// The number both should see.
+    pub number: String,
+    /// The other person's keys it was made from.
+    pub keys: PublicKeys,
+    /// The user has confirmed these keys before.
+    pub checked: bool,
+    /// They are not the keys known until now.
+    pub changed: bool,
+}
+
+/// The known keys of `account`, from the file next to the settings.
+pub fn open_keys(account: &str) -> Result<Arc<Keys>> {
+    let Some(settings) = crate::config::config_path() else {
+        bail!("no user configuration folder found, so there is nowhere to keep encryption keys");
+    };
+    Ok(Arc::new(Keys::open(account, &settings.with_file_name(KEYS_FILE))?))
+}
+
 impl Carrier {
     /// Opens whatever `account` has set up: Firebase when a Hermes sign-in
     /// is saved for it and the project is known, Gmail when an app password
     /// is saved. Each account uses only its own sign-in and password.
     pub fn open(account: &str, settings: &Settings) -> Result<Self> {
+        let keys = open_keys(account)?;
         let signed_in = secrets::load_optional(&secrets::firebase_entry_for(account)?)?.is_some();
         let cloud = match signed_in {
             true => {
@@ -54,12 +80,12 @@ impl Carrier {
                          project; add api_key and database_url under [firebase] in the settings file"
                     );
                 };
-                Cloud::open(config?, account)?
+                Cloud::open(config?, account, Arc::clone(&keys))?
             }
             false => None,
         };
         let gmail = secrets::load_optional(&secrets::entry_for(account)?)?
-            .map(|password| GmailTransport::new(account, password));
+            .map(|password| GmailTransport::new(account, password, keys));
         if cloud.is_none() && gmail.is_none() {
             bail!(
                 "nothing is set up for {account}; run `hermes setup --firebase {account}` to use Firebase, \
@@ -74,8 +100,10 @@ impl Carrier {
     ///
     /// Recipients who cannot be reached either way are named in the error.
     /// Firebase goes first; if Gmail then fails, the error says who already
-    /// has the message.
+    /// has the message. Chat is encrypted for everyone; when that is not
+    /// possible for one of them, nothing is sent.
     pub async fn send(&self, message: &OutgoingMessage) -> Result<Delivery> {
+        let sealed = message.kind == Kind::Chat && !message.plain;
         let mut on_firebase: Vec<(String, String)> = Vec::new();
         let mut by_mail: Vec<String> = Vec::new();
         for address in &message.to {
@@ -95,18 +123,29 @@ impl Carrier {
                 names.join(", ") + if names.len() == 1 { " is" } else { " are" }
             );
         }
+        let by_gmail = OutgoingMessage { to: by_mail.clone(), ..message.clone() };
+        if let Some(gmail) = &self.gmail
+            && !by_mail.is_empty()
+        {
+            // Before anything goes out by the other route.
+            self.check_mail(gmail, &by_gmail).await?;
+        }
         let mut delivery = Delivery::default();
         if let Some(cloud) = &self.cloud
             && !on_firebase.is_empty()
         {
-            let uids: Vec<String> = on_firebase.iter().map(|(_, uid)| uid.clone()).collect();
-            cloud.send(message, &uids).await?;
+            if sealed {
+                cloud.send_sealed(message, &on_firebase).await?;
+            } else {
+                let uids: Vec<String> = on_firebase.iter().map(|(_, uid)| uid.clone()).collect();
+                cloud.send(message, &uids).await?;
+            }
             delivery.firebase = on_firebase.into_iter().map(|(address, _)| address).collect();
         }
         if let Some(gmail) = &self.gmail
             && !by_mail.is_empty()
         {
-            let sent = gmail.send(&OutgoingMessage { to: by_mail.clone(), ..message.clone() }).await;
+            let sent = gmail.send(&by_gmail).await;
             if !delivery.firebase.is_empty() {
                 let (reached, missed) = (delivery.firebase.join(", "), by_mail.join(", "));
                 sent.with_context(|| format!("delivered to {reached} on Hermes, but not to {missed} by Gmail"))?;
@@ -116,6 +155,80 @@ impl Carrier {
             delivery.gmail = by_mail;
         }
         Ok(delivery)
+    }
+
+    /// Makes sure the account has a key for a mail to carry, also an
+    /// invitation, so that the answer can be encrypted. For chat, also that it
+    /// can be encrypted for everyone.
+    async fn check_mail(&self, gmail: &GmailTransport, mail: &OutgoingMessage) -> Result<()> {
+        let own = self.identity().await;
+        if mail.kind == Kind::Chat && !mail.plain {
+            own?;
+            gmail.keys.seal_mail(mail)?;
+        }
+        Ok(())
+    }
+
+    fn keys(&self) -> Result<&Keys> {
+        let gmail = self.gmail.as_ref().map(|gmail| &gmail.keys);
+        let Some(keys) = self.cloud.as_ref().map(Cloud::keys).or(gmail) else { bail!("nothing is set up") };
+        Ok(keys)
+    }
+
+    /// The account's own keys, made and published if there are none yet.
+    pub async fn identity(&self) -> Result<Identity> {
+        match &self.cloud {
+            Some(cloud) => cloud.ready().await,
+            None => self.keys()?.ensure_identity(),
+        }
+    }
+
+    /// Replaces the account's keys with new ones.
+    pub async fn reset_keys(&self) -> Result<()> {
+        match &self.cloud {
+            Some(cloud) => cloud.reset_keys().await,
+            None => self.keys()?.save_identity(&Identity::generate()?),
+        }
+    }
+
+    /// Uses `identity`, brought from another computer, and returns the messages
+    /// in the history that it opens.
+    pub async fn import_keys(&self, identity: &Identity) -> Result<Vec<ChatMessage>> {
+        match &self.cloud {
+            Some(cloud) => {
+                cloud.import_keys(identity).await?;
+                cloud.reopen().await
+            }
+            None => self.keys()?.save_identity(identity).map(|()| Vec::new()),
+        }
+    }
+
+    /// What to compare with `address`, for the keys they use now: those in the
+    /// database, or else the latest that came with their mail.
+    pub async fn safety(&self, address: &str) -> Result<Safety> {
+        let (own, keys) = (self.identity().await?, self.keys()?);
+        let known = keys.of(address)?;
+        let there = match &self.cloud {
+            Some(cloud) => cloud.keys_for(address).await?,
+            None => None,
+        };
+        let latest = || known.as_ref().map(|known| known.offered.as_ref().unwrap_or(&known.keys).clone());
+        let Some(theirs) = there.or_else(latest) else {
+            bail!("there is no encryption key for {address} yet; they need to open Hermes 0.7 or later once");
+        };
+        let number = seal::safety_number((keys.account(), own.public()), (address, &theirs));
+        let changed = known.as_ref().is_some_and(|known| known.keys != theirs);
+        Ok(Safety { number, checked: !changed && known.is_some_and(|known| known.checked), changed, keys: theirs })
+    }
+
+    /// Records that the user compared the number for `keys` with `address`,
+    /// and returns the messages in the history that can be opened now.
+    pub async fn confirm(&self, address: &str, keys: &PublicKeys) -> Result<Vec<ChatMessage>> {
+        self.keys()?.confirm(address, keys)?;
+        match &self.cloud {
+            Some(cloud) => cloud.reopen().await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Records `address` as accepted on Firebase, when Firebase is set up
@@ -237,7 +350,9 @@ fn timestamp(message: &ChatMessage) -> i64 {
 mod tests {
     use super::*;
     use crate::message::Kind;
-    use crate::cloud::tests::{cloud, database, outgoing, run};
+    use crate::cloud::tests::{cloud, cloud_of, database, outgoing, private, published, run};
+    use crate::message::Protection;
+    use crate::seal::tests::identity;
     use crate::testing::{self, Reply};
 
     fn at(date: Option<&str>, body: &str) -> ChatMessage {
@@ -252,6 +367,8 @@ mod tests {
             date: date.map(str::to_owned),
             hermes: true,
             kind: Kind::Chat,
+            key: None,
+            protection: None,
         }
     }
 
@@ -269,9 +386,13 @@ mod tests {
         assert_eq!(last_two, vec!["mail, 10:00 UTC", "firebase, 10:01 UTC"]);
     }
 
-    /// Answers address lookups: bob is `u2`, carol is `u3`, nobody else is known.
+    /// Answers address lookups: bob is `u2`, carol is `u3`, nobody else is
+    /// known. Their keys are 2 and 3, and those of the user (`u1`) are 1.
     fn directory(request: &testing::Request) -> Reply {
         match request.path() {
+            "/keys/u1.json" => Reply::ok(published(1)),
+            "/keys/u2.json" => Reply::ok(published(2)),
+            "/keys/u3.json" => Reply::ok(published(3)),
             "/emailToUid/bob@example,com.json" => Reply::ok("\"u2\""),
             "/emailToUid/carol@example,com.json" => Reply::ok("\"u3\""),
             _ => Reply::ok("null"),
@@ -299,6 +420,87 @@ mod tests {
                 assert_eq!(message["from"], "u1", "the signed-in user, not the mail account");
                 assert_eq!(message["to"], serde_json::json!(["bob@example.com", "carol@example.com"]));
             }
+        });
+    }
+
+    #[test]
+    fn chat_is_encrypted_unless_asked_otherwise() {
+        run(async {
+            let server = database(directory).await;
+            let carrier = Carrier { cloud: Some(cloud_of(&server, "bruce@example.com", 1)), gmail: None };
+            let stored = || server.database_requests().pop().unwrap().body;
+            carrier.send(&private("under the bridge")).await.unwrap();
+            assert!(stored().contains("hermes1.") && !stored().contains("bridge"));
+            carrier.send(&outgoing("under the bridge")).await.unwrap();
+            assert!(stored().contains("under the bridge"), "plain was set");
+            let kept: Vec<_> = carrier.recent(9, "").await.unwrap().iter().map(|message| message.protection).collect();
+            assert_eq!(kept, vec![Some(Protection::Sealed), Some(Protection::Plain)]);
+        });
+    }
+
+    #[test]
+    fn nothing_goes_out_by_firebase_when_the_mail_cannot_be_encrypted() {
+        run(async {
+            let server = database(directory).await;
+            let cloud = cloud_of(&server, "bruce@example.com", 1);
+            let keys = Arc::new(Keys::in_memory("bruce@example.com"));
+            let gmail = GmailTransport::new("bruce@example.com", "unused".into(), keys);
+            let carrier = Carrier { cloud: Some(cloud), gmail: Some(gmail) };
+            let message = OutgoingMessage { to: vec!["bob@example.com".into(), "peter@example.com".into()], ..private("hi") };
+            let error = carrier.send(&message).await.unwrap_err().to_string();
+            assert!(error.contains("no encryption key for peter@example.com"), "{error}");
+            assert!(server.database_requests().iter().all(|request| request.method == "GET"), "bob got no copy");
+        });
+    }
+
+    #[test]
+    fn a_first_invitation_by_mail_already_carries_a_key() {
+        run(async {
+            let new = || GmailTransport::new("bruce@example.com", "unused".into(), Arc::new(Keys::in_memory("bruce@example.com")));
+            let carrier = Carrier { cloud: None, gmail: Some(new()) };
+            let gmail = carrier.gmail.as_ref().unwrap();
+            let invite = OutgoingMessage { kind: Kind::Invite, ..private("hi") };
+            assert_eq!(gmail.keys.seal_mail(&invite).unwrap().key, None, "nothing there yet");
+            carrier.check_mail(gmail, &invite).await.unwrap();
+            let own = gmail.keys.identity().unwrap().unwrap();
+            assert_eq!(gmail.keys.seal_mail(&invite).unwrap().key, Some(own.public().to_text()));
+            assert!(carrier.check_mail(gmail, &private("hi")).await.is_err(), "no key for the recipient");
+        });
+    }
+
+    #[test]
+    fn both_people_compare_the_same_number_and_a_swapped_key_shows() {
+        run(async {
+            // Whoever runs the database gives each of them a key of their own.
+            let swapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let swap = std::sync::Arc::clone(&swapped);
+            let people = move |mine: u8, theirs: u8| {
+                let swap = std::sync::Arc::clone(&swap);
+                move |request: &testing::Request| match request.path() {
+                    "/keys/u1.json" => Reply::ok(published(mine)),
+                    "/keys/u2.json" if swap.load(std::sync::atomic::Ordering::SeqCst) => Reply::ok(published(9)),
+                    "/keys/u2.json" => Reply::ok(published(theirs)),
+                    path if path.starts_with("/emailToUid/") => Reply::ok("\"u2\""),
+                    _ => Reply::ok("null"),
+                }
+            };
+            let (one, two) = (database(people(1, 2)).await, database(people(2, 1)).await);
+            let bruce = Carrier { cloud: Some(cloud_of(&one, "bruce@example.com", 1)), gmail: None };
+            let peter = Carrier { cloud: Some(cloud_of(&two, "peter@example.com", 2)), gmail: None };
+            let (his, hers) =
+                (bruce.safety("peter@example.com").await.unwrap(), peter.safety("bruce@example.com").await.unwrap());
+            assert_eq!(his.number, hers.number);
+            assert!(!his.checked && !his.changed);
+            bruce.confirm("peter@example.com", &his.keys).await.unwrap();
+            assert!(bruce.safety("peter@example.com").await.unwrap().checked);
+
+            swapped.store(true, std::sync::atomic::Ordering::SeqCst);
+            let after = bruce.safety("peter@example.com").await.unwrap();
+            assert!(after.changed && !after.checked && after.number != his.number);
+            assert_eq!(&after.keys, identity(9).public());
+            let to_peter = OutgoingMessage { to: vec!["peter@example.com".into()], ..private("hi") };
+            let error = bruce.send(&to_peter).await.unwrap_err().to_string();
+            assert!(error.contains("HAS CHANGED") && error.contains("hermes verify"), "{error}");
         });
     }
 

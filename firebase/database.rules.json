@@ -9,6 +9,13 @@
         ".validate": "newData.val() === auth.uid && auth.token.email.matches(/^[!-+.-~-]+$/) && newData.getPriority() === null"
       }
     },
+    "keys": {
+      "$uid": {
+        ".read": "auth !== null && auth.token.email_verified === true",
+        ".write": "auth !== null && auth.token.email_verified === true && auth.uid === $uid",
+        ".validate": "newData.isString() && newData.val().length === 1622 && newData.val().matches(/^[0-9A-Za-z_-]+$/) && !newData.val().matches(/\\s/) && newData.getPriority() === null"
+      }
+    },
     "contacts": {
       "$uid": {
         ".read": "auth !== null && auth.token.email_verified === true && auth.uid === $uid",
@@ -43,7 +50,7 @@
             ".validate": "newData.isString() && newData.val().matches(/^[0-9a-z_.-]{1,32}$/) && !newData.val().matches(/\\s/) && newData.parent().child('kind').val() !== 'invite' && newData.getPriority() === null"
           },
           "body": {
-            ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 4000 && (newData.val().length <= 1000 || newData.parent().child('kind').val() !== 'invite') && newData.getPriority() === null"
+            ".validate": "newData.isString() && newData.val().length >= 1 && (newData.val().length <= 4000 || (newData.val().length <= 18000 && newData.val().matches(/^hermes1[.][0-9A-Za-z_-]+$/) && !newData.val().matches(/\\s/))) && (newData.val().length <= 1000 || newData.parent().child('kind').val() !== 'invite') && newData.getPriority() === null"
           },
           "sentAt": {
             ".validate": "newData.val() === now && newData.getPriority() === null"
@@ -79,7 +86,7 @@
             ".validate": "newData.isString() && newData.val().matches(/^[0-9a-z_.-]{1,32}$/) && !newData.val().matches(/\\s/) && newData.parent().child('kind').val() !== 'invite' && newData.getPriority() === null"
           },
           "body": {
-            ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 4000 && (newData.val().length <= 1000 || newData.parent().child('kind').val() !== 'invite') && newData.getPriority() === null"
+            ".validate": "newData.isString() && newData.val().length >= 1 && (newData.val().length <= 4000 || (newData.val().length <= 18000 && newData.val().matches(/^hermes1[.][0-9A-Za-z_-]+$/) && !newData.val().matches(/\\s/))) && (newData.val().length <= 1000 || newData.parent().child('kind').val() !== 'invite') && newData.getPriority() === null"
           },
           "sentAt": {
             ".validate": "newData.val() === now && newData.getPriority() === null"

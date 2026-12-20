@@ -1,15 +1,16 @@
-//! Secret storage in the operating system keyring: the Gmail app password
-//! and the Firebase refresh token, each under its own service name.
+//! Secret storage in the operating system keyring: the Gmail app password,
+//! the Firebase refresh token and the encryption key (see [`crate::keys`]),
+//! each under its own service name.
 //!
-//! Both live only in the keyring (Windows Credential Manager or the Secret
-//! Service on Linux). They are never written to a file or printed. The
-//! Firebase password itself is not stored at all: signing in once gives a
+//! They live only in the keyring (Windows Credential Manager or the Secret
+//! Service on Linux) and are never written to a file. Only the encryption key
+//! is ever printed, by `hermes key export`. The Firebase password itself is not stored at all: signing in once gives a
 //! refresh token, which is what Hermes keeps.
 
 use anyhow::{Result, bail};
 use keyring::Entry;
 
-use crate::config::{FIREBASE_KEYRING_SERVICE, KEYRING_SERVICE};
+use crate::config::{FIREBASE_KEYRING_SERVICE, KEYRING_SERVICE, KEYS_KEYRING_SERVICE};
 
 /// Removes the spaces Google shows inside a 16-character app password.
 pub fn normalize_app_password(input: &str) -> String {
@@ -36,6 +37,11 @@ pub fn firebase_entry_for(account: &str) -> Result<Entry> {
     Ok(Entry::new(FIREBASE_KEYRING_SERVICE, account)?)
 }
 
+/// Returns the keyring entry that holds the encryption key of `account`.
+pub fn identity_entry_for(account: &str) -> Result<Entry> {
+    Ok(Entry::new(KEYS_KEYRING_SERVICE, account)?)
+}
+
 /// Stores a Firebase refresh token in `entry`.
 pub fn store_token(entry: &Entry, token: &str) -> Result<()> {
     if token.trim().is_empty() {
@@ -45,7 +51,7 @@ pub fn store_token(entry: &Entry, token: &str) -> Result<()> {
     Ok(())
 }
 
-/// Loads the secret held in `entry` (an app password or a refresh token),
+/// Loads the secret held in `entry` (an app password, a token or a key),
 /// or `None` if none is saved.
 pub fn load_optional(entry: &Entry) -> Result<Option<String>> {
     match entry.get_password() {

@@ -10,12 +10,16 @@
 
 use crate::config::{MAX_ADDRESS_LEN, Settings, base_address};
 use crate::contacts::{MAX_DISPLAY_NAME_LEN, nickname_for};
-use crate::message::{ChatMessage, Kind};
+use crate::message::{ChatMessage, Kind, Protection};
 use crate::style::Style;
 
 /// Longest message text shown, in characters. Messages through Firebase are
 /// at most 4000; only mail can be longer.
 const MAX_SHOWN_BODY: usize = 10_000;
+/// Shown in place of an encrypted message that could not be opened.
+const LOCKED: &str = "(an encrypted message that could not be opened; `hermes verify <friend>` may tell why)";
+/// Follows the sender of a message that was not encrypted.
+const NOT_ENCRYPTED: &str = "(not encrypted)";
 /// Put before every line of a message after its first.
 const CONTINUATION: &str = "    ";
 
@@ -155,11 +159,13 @@ pub fn inbox_line_styled(message: &ChatMessage, settings: &Settings, own_account
     let raw_date = message.date.as_deref().unwrap_or("unknown date");
     if base_address(&message.from) == base_address(own_account) {
         let body = match message.kind {
+            Kind::Chat if message.protection == Some(Protection::Locked) => LOCKED,
             Kind::Chat => message.body.as_str(),
             Kind::Invite => "(invitation)",
             Kind::Accept => "(invitation accepted)",
         };
-        return sent_line_styled(settings, &message.to, message.group.as_deref(), body, raw_date, style);
+        let line = sent_line_styled(settings, &message.to, message.group.as_deref(), body, raw_date, style);
+        return if message.protection == Some(Protection::Plain) { not_encrypted(&line, style) } else { line };
     }
     let date = style.muted(&format!("[{raw_date}]"));
     let sender = style.friend(&sender_label(message, settings));
@@ -168,11 +174,19 @@ pub fn inbox_line_styled(message: &ChatMessage, settings: &Settings, own_account
         Kind::Invite => return format!("{date} {sender} {}", style.muted("added you on Hermes.")),
         Kind::Accept => return format!("{date} {sender} {}", style.muted("accepted your invitation.")),
     }
-    let body = clean_body(&message.body);
-    match group_label(message, settings, own_account) {
-        Some(group) => format!("{date} {sender} {}: {body}", style.muted(&format!("({group})"))),
-        None => format!("{date} {sender}: {body}"),
-    }
+    let body = match message.protection {
+        Some(Protection::Locked) => style.muted(LOCKED),
+        _ => clean_body(&message.body),
+    };
+    let group = group_label(message, settings, own_account).map(|group| format!("({group})"));
+    let mark = (message.protection == Some(Protection::Plain)).then(|| NOT_ENCRYPTED.to_owned());
+    let notes: String = [group, mark].into_iter().flatten().map(|note| format!(" {}", style.muted(&note))).collect();
+    format!("{date} {sender}{notes}: {body}")
+}
+
+/// Marks the line of a message the user sent as readable text.
+pub fn not_encrypted(line: &str, style: Style) -> String {
+    format!("{line} {}", style.muted(NOT_ENCRYPTED))
 }
 
 /// Formats a message the user just sent, in the same layout as inbox lines:
@@ -254,6 +268,42 @@ pub fn friends_listing(settings: &Settings) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unencrypted_and_locked_messages_are_marked() {
+        let mut friends = Settings::default();
+        friends.friends.insert("peter".into(), "peter@example.com".into());
+        let mut message = ChatMessage {
+            from: "peter@example.com".into(),
+            from_name: None,
+            to: vec!["bruce@example.com".into()],
+            group: None,
+            body: "hello".into(),
+            message_id: None,
+            in_reply_to: None,
+            date: Some("today".into()),
+            hermes: true,
+            kind: Kind::Chat,
+            key: None,
+            protection: None,
+        };
+        let line = |message: &ChatMessage| inbox_line(message, &friends, "bruce@example.com");
+        assert_eq!(line(&message), "[today] peter: hello", "from a version before 0.7");
+        message.protection = Some(Protection::Sealed);
+        assert_eq!(line(&message), "[today] peter: hello");
+        message.protection = Some(Protection::Plain);
+        assert_eq!(line(&message), "[today] peter (not encrypted): hello");
+        message.group = Some("team".into());
+        assert_eq!(line(&message), "[today] peter (group team) (not encrypted): hello");
+        message.protection = Some(Protection::Locked);
+        message.body = "hermes1.AAAA".into();
+        assert!(line(&message).contains("could not be opened") && !line(&message).contains("AAAA"));
+        message.from = "bruce@example.com".into();
+        assert!(line(&message).contains("could not be opened") && !line(&message).contains("AAAA"), "one's own mail");
+        message.protection = Some(Protection::Plain);
+        message.body = "hi".into();
+        assert!(line(&message).ends_with(": hi (not encrypted)"), "{}", line(&message));
+    }
+
     fn settings() -> Settings {
         let mut settings = Settings::default();
         settings.friends.insert("bob".into(), "bob@example.com".into());
@@ -273,6 +323,8 @@ mod tests {
             date: Some("2026-12-17T10:00:00Z".into()),
             hermes: true,
             kind: Kind::Chat,
+            key: None,
+            protection: None,
         }
     }
 

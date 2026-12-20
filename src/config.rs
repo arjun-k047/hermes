@@ -41,6 +41,9 @@ pub const KEYRING_SERVICE: &str = "hermes";
 /// Service name under which the Firebase refresh token is stored in the OS keyring.
 pub const FIREBASE_KEYRING_SERVICE: &str = "hermes-firebase";
 
+/// Service name under which the encryption key is stored in the OS keyring.
+pub const KEYS_KEYRING_SERVICE: &str = "hermes-keys";
+
 /// Plus-address tag that routes chat mail to the Hermes label.
 pub const PLUS_TAG: &str = "hermes";
 

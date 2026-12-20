@@ -27,6 +27,16 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 toml = "=1.2.3"
 webpki-roots = "=1.0.12"
 
+# End-to-end encryption (src/seal.rs).
+base64 = "=0.23.1"
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = "=0.4.4"
+hkdf = "=0.13.0"
+ml-kem = { version = "=0.3.8", features = ["getrandom", "zeroize"] }
+sha2 = "=0.11.3"
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["getrandom", "static_secrets", "zeroize"] }
+zeroize = "=1.9.2"
+
 # Used to put the terminal back as it was when the chat window closes.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }

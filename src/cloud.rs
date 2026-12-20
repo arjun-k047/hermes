@@ -12,13 +12,18 @@
 //! collected again. What is shown always comes from the history.
 //! Request URLs, bodies and replies are built and read in [`crate::firebase`].
 //!
+//! Chat is encrypted before it leaves this computer ([`Cloud::send_sealed`])
+//! and decrypted before it is saved. The database also holds everybody's
+//! public keys, at `/keys/<uid>`; which of them to trust is decided in
+//! [`crate::keys`].
+//!
 //! Every request goes over HTTPS with the same rustls settings as the mail
 //! connections ([`crate::transport::tls_client_config`]); plain HTTP is
 //! refused by the client itself.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -33,7 +38,9 @@ use crate::firebase::{
     self, AuthCall, AuthError, Envelope, FirebaseConfig, KeyQuery, SseParser, StreamChange, Tokens,
 };
 use crate::history::{self, History};
-use crate::message::{ChatMessage, Kind, OutgoingMessage};
+use crate::keys::{self, Keys, Trust};
+use crate::message::{ChatMessage, Kind, OutgoingMessage, Protection};
+use crate::seal::{self, Content, Context as SealContext, Identity, PublicKeys};
 use crate::secrets;
 use crate::watch::{Backoff, WatchEvent};
 
@@ -190,12 +197,13 @@ pub struct Cloud {
     // Both are locked only briefly, never across an `.await`.
     session: Mutex<Session>,
     history: Mutex<History>,
+    keys: Arc<Keys>,
 }
 
 impl Cloud {
     /// Opens the client for `account` with the refresh token saved in the
     /// keyring for it. Returns `None` if no token is saved.
-    pub fn open(config: FirebaseConfig, account: &str) -> Result<Option<Self>> {
+    pub fn open(config: FirebaseConfig, account: &str, keys: Arc<Keys>) -> Result<Option<Self>> {
         let token_entry = secrets::firebase_entry_for(account)?;
         let Some(refresh_token) = secrets::load_optional(&token_entry)? else {
             return Ok(None);
@@ -212,6 +220,7 @@ impl Cloud {
             token_entry,
             session: Mutex::new(Session { refresh_token, id_token: None, uid: None, clock_behind: 0 }),
             history: Mutex::new(history),
+            keys,
         }))
     }
 
@@ -323,6 +332,71 @@ impl Cloud {
         Ok(found.as_str().filter(|uid| firebase::is_uid(uid)).map(str::to_owned))
     }
 
+    /// The user's own keys, with the public ones in the database, so that
+    /// others can encrypt to them. Makes them the first time.
+    ///
+    /// An account has one key. When the database has another one than this
+    /// computer, that is an error: replacing it unasked would lock out the
+    /// computer it belongs to and look like an attack to every friend.
+    pub async fn ready(&self) -> Result<Identity> {
+        let path = format!("keys/{}", self.uid().await?);
+        let published = self.request(Method::GET, &path, None, None).await;
+        let published = published.context("could not read your encryption key from the Hermes database")?;
+        let own = self.keys.identity()?;
+        match (own, published.as_str()) {
+            (Some(own), Some(text)) if own.public().to_text() == text => Ok(own),
+            (_, None) => {
+                let own = self.keys.ensure_identity()?;
+                self.publish(&own).await?;
+                Ok(own)
+            }
+            _ => bail!(
+                "your account {} uses an encryption key that is not on this computer. Run `hermes key export` on the \
+                 computer that has it and `hermes key import` here. If it is lost, `hermes key reset` makes a new one",
+                self.account
+            ),
+        }
+    }
+
+    async fn publish(&self, identity: &Identity) -> Result<()> {
+        let path = format!("keys/{}", self.uid().await?);
+        let published = self.request(Method::PUT, &path, None, Some(&json!(identity.public().to_text()))).await;
+        published.map(drop).context("could not publish your encryption key in the Hermes database")
+    }
+
+    /// Replaces the user's keys with new ones, here and in the database.
+    pub async fn reset_keys(&self) -> Result<()> {
+        let identity = Identity::generate()?;
+        // Published first: if that fails, the old key still works everywhere.
+        self.publish(&identity).await?;
+        self.keys.save_identity(&identity)
+    }
+
+    /// Uses `identity`, brought from another computer, as the user's keys.
+    pub async fn import_keys(&self, identity: &Identity) -> Result<()> {
+        let path = format!("keys/{}", self.uid().await?);
+        let published = self.request(Method::GET, &path, None, None).await?;
+        if published.as_str().is_some_and(|text| text != identity.public().to_text()) {
+            bail!("this is not the key your account {} uses now; export it again on the other computer", self.account);
+        }
+        self.keys.save_identity(identity)?;
+        self.ready().await.map(drop)
+    }
+
+    /// The keys the user `uid` has in the database, if any.
+    async fn keys_at(&self, uid: &str) -> Result<Option<PublicKeys>> {
+        let found = self.request(Method::GET, &format!("keys/{uid}"), None, None).await?;
+        found.as_str().map(PublicKeys::from_text).transpose()
+    }
+
+    /// The keys `address` uses now, if they use Hermes on Firebase and have any.
+    pub async fn keys_for(&self, address: &str) -> Result<Option<PublicKeys>> {
+        match self.uid_for(address).await? {
+            Some(uid) => self.keys_at(&uid).await,
+            None => Ok(None),
+        }
+    }
+
     /// Records that the user accepts messages from `other_uid`, whose address
     /// is `address`. That answers an invitation from them, so one that waits is
     /// deleted from the database with it. The history keeps it.
@@ -332,6 +406,11 @@ impl Cloud {
         update[format!("contacts/{uid}/{other_uid}")] = json!(true);
         self.request(Method::PATCH, "", None, Some(&update)).await?;
         self.history().answer_invitations(&self.account, other_uid, address)
+    }
+
+    /// The account's keys and the ones known for others.
+    pub fn keys(&self) -> &Arc<Keys> {
+        &self.keys
     }
 
     fn history(&self) -> MutexGuard<'_, History> {
@@ -371,17 +450,15 @@ impl Cloud {
             body: message.body.clone(),
             sent_at: 0,
             kind: firebase::kind_name(message.kind).to_owned(),
+            protection: None,
         }
     }
 
-    /// Delivers `message` into the inboxes of `recipient_uids` in one update,
-    /// and keeps a copy in the history.
-    ///
-    /// A message the rules would refuse for its length or its number of
-    /// recipients is refused here, with the reason; the rules only say
-    /// "Permission denied". Length is counted
-    /// in UTF-16 units, the larger of the usual ways to count.
-    pub async fn send(&self, message: &OutgoingMessage, recipient_uids: &[String]) -> Result<()> {
+    /// Refuses, with the reason, a message the rules would refuse for its
+    /// length or its number of recipients; the rules only say "Permission
+    /// denied". Length is counted in UTF-16 units, the larger of the usual
+    /// ways to count.
+    fn check_size(message: &OutgoingMessage) -> Result<()> {
         let length = message.body.encode_utf16().count();
         if length > firebase::MAX_BODY_LEN {
             bail!("the message is {length} characters long; Hermes on Firebase takes at most {}", firebase::MAX_BODY_LEN);
@@ -389,14 +466,67 @@ impl Cloud {
         if message.to.len() > firebase::MAX_RECIPIENTS {
             bail!("{} recipients are too many; Hermes on Firebase takes at most {}", message.to.len(), firebase::MAX_RECIPIENTS);
         }
+        Ok(())
+    }
+
+    /// Delivers `message` as readable text into the inboxes of
+    /// `recipient_uids` in one update, and keeps a copy in the history. Only
+    /// for invitations and their acceptance, whose text Hermes writes, and for
+    /// chat the user wants to send that way.
+    pub async fn send(&self, message: &OutgoingMessage, recipient_uids: &[String]) -> Result<()> {
+        if message.kind == Kind::Chat && !message.plain {
+            bail!("chat is not sent as readable text unless asked for");
+        }
+        Self::check_size(message)?;
         let uid = self.uid().await?;
-        let mut envelope = self.envelope(message, uid.clone());
+        let mut envelope = self.envelope(message, uid);
+        envelope.protection = message.plain.then_some(Protection::Plain);
         let id = new_push_id();
         let update = firebase::fan_out(&envelope, &id, recipient_uids);
+        self.deliver(message.kind, id, envelope, &update).await
+    }
+
+    /// Encrypts `message` for each of `recipients`, given as addresses with
+    /// their user IDs, and delivers it in one update. The history keeps a
+    /// readable copy.
+    ///
+    /// When one of them has no key, or not the one known for them, nothing is
+    /// sent to anybody.
+    pub async fn send_sealed(&self, message: &OutgoingMessage, recipients: &[(String, String)]) -> Result<()> {
+        Self::check_size(message)?;
+        let own = self.ready().await?;
+        let envelope = self.envelope(message, self.uid().await?);
+        let id = new_push_id();
+        let context = SealContext { id: &id, from: &envelope.from_email, to: &envelope.to };
+        let content =
+            Content { name: envelope.from_name.clone(), group: envelope.group.clone(), body: envelope.body.clone() };
+        let mut sealed = Vec::new();
+        for (address, uid) in recipients {
+            let address = base_address(address);
+            let Some(theirs) = self.keys_at(uid).await? else {
+                bail!(
+                    "{address} has no encryption key yet, so nothing was sent; they need to open Hermes 0.7 or later \
+                     once. {}",
+                    keys::PLAIN_HINT
+                );
+            };
+            if self.keys.see(&address, &theirs, crate::unix_now())? == Trust::Changed {
+                return Err(keys::changed(&address));
+            }
+            let body = seal::seal(&own, &theirs, &context, &content)?;
+            sealed.push((uid.clone(), Envelope { body, from_name: None, group: None, ..envelope.clone() }));
+        }
+        let update = firebase::fan_out_each(&sealed, &id);
+        let kept = Envelope { protection: Some(Protection::Sealed), ..envelope };
+        self.deliver(message.kind, id, kept, &update).await
+    }
+
+    /// Writes `update` to the database and keeps `envelope` in the history.
+    async fn deliver(&self, kind: Kind, id: String, mut envelope: Envelope, update: &Value) -> Result<()> {
         let started = now_millis() as i64;
-        match self.request(Method::PATCH, "", None, Some(&update)).await {
+        match self.request(Method::PATCH, "", None, Some(update)).await {
             // The rules give no reason, and this is the usual one.
-            Err(error) if message.kind == Kind::Invite && error.to_string().contains("Permission denied") => {
+            Err(error) if kind == Kind::Invite && error.to_string().contains("Permission denied") => {
                 return Err(error.context(
                     "the invitation was not accepted; one from you is probably still waiting for their answer",
                 ));
@@ -404,6 +534,7 @@ impl Cloud {
             written => drop(written?),
         }
         envelope.sent_at = started + self.session.lock().expect("session lock").clock_behind;
+        let uid = envelope.from.clone();
         if let Err(error) = self.history().save(&self.account, &uid, &[(id, envelope)]) {
             // Reported as an error, it would be sent again.
             eprintln!("warning: the message was sent, but your copy of it could not be saved: {error:#}");
@@ -414,9 +545,11 @@ impl Cloud {
     /// Moves everything that waits in the database into the history: received
     /// messages, and sent copies that versions before 0.6 left there. Waiting
     /// invitations are copied and stay until they are answered, which keeps
-    /// their senders from sending more.
+    /// their senders from sending more. So do encrypted messages while this
+    /// computer does not have the account's key, which is an error at the end.
     pub async fn collect(&self) -> Result<()> {
         let uid = self.uid().await?;
+        let mut held_back = None;
         for folder in ["sent", "inbox"] {
             let mut start: Option<String> = None;
             loop {
@@ -425,7 +558,8 @@ impl Cloud {
                 let keys = found.as_object();
                 let count = keys.map_or(0, |page| page.len());
                 let last = keys.and_then(|page| page.keys().max().cloned());
-                let messages = firebase::messages(found);
+                let (messages, held) = self.take_in(firebase::messages(found)).await?;
+                held_back = held.or(held_back);
                 self.history().save(&self.account, &uid, &messages)?;
                 self.delete_saved(folder, &uid, &messages).await?;
                 // What stays there, such as waiting invitations, is passed over.
@@ -435,7 +569,79 @@ impl Cloud {
                 start = last;
             }
         }
-        Ok(())
+        held_back.map_or(Ok(()), |reason| Err(anyhow!(reason)))
+    }
+
+    /// Prepares messages from the database for the history: decrypts them and
+    /// notes how they were protected. Also returns why encrypted ones were
+    /// left out, if any were, because this computer lacks the account's key.
+    async fn take_in(&self, messages: Vec<(String, Envelope)>) -> Result<(Vec<(String, Envelope)>, Option<String>)> {
+        let (mut taken, mut held_back) = (Vec::new(), None);
+        // Asked for once, after the messages were there: one sealed for an
+        // earlier key of the account then cannot be meant for another computer.
+        let mut own: Option<Result<Identity>> = None;
+        for (id, mut envelope) in messages {
+            envelope.protection = None;
+            if Kind::from_header(&envelope.kind) == Kind::Chat {
+                if !seal::is_sealed(&envelope.body) {
+                    envelope.protection = Some(Protection::Plain);
+                } else {
+                    if own.is_none() {
+                        own = Some(self.ready().await);
+                    }
+                    match own.as_ref().expect("set above") {
+                        Ok(own) => envelope = self.open_sealed(own, &id, envelope).await?,
+                        Err(error) => {
+                            held_back = Some(format!("encrypted messages wait for you there: {error:#}"));
+                            continue;
+                        }
+                    }
+                }
+            }
+            taken.push((id, envelope));
+        }
+        Ok((taken, held_back))
+    }
+
+    /// `envelope` decrypted, or as it is and marked [`Protection::Locked`]
+    /// when that is not possible with the key trusted for its sender.
+    async fn open_sealed(&self, own: &Identity, id: &str, envelope: Envelope) -> Result<Envelope> {
+        let trusted = || Ok::<_, anyhow::Error>(self.keys.of(&envelope.from_email)?.map(|known| known.keys));
+        let mut sender = trusted()?;
+        // Asked only when needed: a first message, or one with another key.
+        if !sender.as_ref().is_some_and(|sender| seal::is_from(&envelope.body, sender)) {
+            if let Some(now) = self.keys_at(&envelope.from).await? {
+                self.keys.see(&envelope.from_email, &now, crate::unix_now())?;
+            }
+            sender = trusted()?;
+        }
+        let context = SealContext { id, from: &envelope.from_email, to: &envelope.to };
+        let content = sender.and_then(|sender| seal::open(own, &sender, &context, &envelope.body).ok());
+        Ok(match content {
+            Some(Content { name, group, body }) => {
+                Envelope { from_name: name, group, body, protection: Some(Protection::Sealed), ..envelope }
+            }
+            None => Envelope { protection: Some(Protection::Locked), ..envelope },
+        })
+    }
+
+    /// Tries again to open the messages in the history that could not be
+    /// opened, after a key was confirmed or imported. Returns those it opened.
+    pub async fn reopen(&self) -> Result<Vec<ChatMessage>> {
+        let locked = self.history().locked(&self.account)?;
+        if locked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let own = self.ready().await?;
+        let mut opened = Vec::new();
+        for (number, id, envelope) in locked {
+            let envelope = self.open_sealed(&own, &id, envelope).await?;
+            if envelope.protection == Some(Protection::Sealed) {
+                self.history().unlock(number, &envelope)?;
+                opened.push(envelope.to_chat_message(&id));
+            }
+        }
+        Ok(opened)
     }
 
     /// Deletes `messages`, which are in the history, from the database.
@@ -450,7 +656,8 @@ impl Cloud {
 
     /// Deletes everything the user stored in the database: every message in
     /// their inbox and sent folder (one by one, as the rules allow), whom they
-    /// accepted, and the entry that lets others find them. Messages they sent
+    /// accepted, their public key and the entry that lets others find them. The
+    /// secret key stays in the keyring. Messages they sent
     /// stay with their recipients, and the history on this computer stays.
     /// Returns how many messages were deleted.
     pub async fn delete_data(&self) -> Result<usize> {
@@ -463,6 +670,7 @@ impl Cloud {
             }
         }
         self.request(Method::DELETE, &format!("contacts/{uid}"), None, None).await?;
+        self.request(Method::DELETE, &format!("keys/{uid}"), None, None).await?;
         let key = firebase::email_key(&self.account)?;
         self.request(Method::DELETE, &format!("emailToUid/{key}"), None, None).await?;
         Ok(deleted)
@@ -579,6 +787,10 @@ impl Cloud {
                     }
                     StreamChange::Cancelled => bail!("Firebase stopped the inbox stream: reading it is no longer allowed"),
                 };
+                let (messages, held_back) = self.take_in(messages).await?;
+                if let Some(reason) = held_back {
+                    on_event(WatchEvent::Notice(reason));
+                }
                 self.history().save(&self.account, &uid, &messages)?;
                 // Also after a keep-alive: another Hermes may have added some.
                 let (new, next) = self.history().received_after(&self.account, *position)?;
@@ -660,6 +872,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::seal::tests::identity;
     use crate::testing::{DATABASE_HOST, FakeFirebase, Reply, Request};
 
     fn envelope(body: &str) -> Envelope {
@@ -672,6 +885,7 @@ pub(crate) mod tests {
             body: body.into(),
             sent_at: 0,
             kind: "chat".into(),
+            protection: None,
         }
     }
 
@@ -1083,7 +1297,284 @@ pub(crate) mod tests {
             token_entry: secrets::firebase_entry_for("alice@example.com").unwrap(),
             session: Mutex::new(Session { refresh_token: "RT".into(), id_token: None, uid: None, clock_behind: 0 }),
             history: Mutex::new(History::in_memory()),
+            keys: Arc::new(Keys::in_memory("alice@example.com")),
         }
+    }
+
+    /// Like [`cloud`], for `address` with the keys `number` of
+    /// [`crate::seal::tests::identity`].
+    pub(crate) fn cloud_of(server: &FakeFirebase, address: &str, number: u8) -> Cloud {
+        let keys = Keys::in_memory(address);
+        keys.save_identity(&identity(number)).unwrap();
+        Cloud { account: address.into(), keys: Arc::new(keys), ..cloud(server) }
+    }
+
+    /// The keys `number` as the database has them.
+    pub(crate) fn published(number: u8) -> Value {
+        json!(identity(number).public().to_text())
+    }
+
+    /// A chat message to be encrypted.
+    pub(crate) fn private(body: &str) -> OutgoingMessage {
+        OutgoingMessage { plain: false, from_name: Some("Bruce W".into()), group: Some("team".into()), ..outgoing(body) }
+    }
+
+    /// `body` as Peter (`u2`, keys 2) seals it for Bruce (`u1`, keys 1).
+    fn from_peter(id: &str, body: &str) -> Value {
+        sealed_by(2, id, body, 1)
+    }
+
+    fn sealed_by(sender: u8, id: &str, body: &str, recipient: u8) -> Value {
+        let to = vec!["bruce@example.com".to_owned()];
+        let context = SealContext { id, from: "peter@example.com", to: &to };
+        let content = Content { name: Some("Peter".into()), group: None, body: body.into() };
+        let body = seal::seal(&identity(sender), identity(recipient).public(), &context, &content).unwrap();
+        json!({ "from": "u2", "fromEmail": "peter@example.com", "to": to, "body": body, "sentAt": 5, "kind": "chat" })
+    }
+
+    /// A database with an inbox for `u1` and the keys of `u1` and `u2`.
+    async fn with_keys(inbox: Value, own: Value, peters: Value) -> FakeFirebase {
+        database(move |request| match (request.method.as_str(), request.path()) {
+            ("GET", "/inbox/u1.json") => Reply::ok(&inbox),
+            ("GET", "/keys/u1.json") => Reply::ok(&own),
+            ("GET", "/keys/u2.json") => Reply::ok(&peters),
+            ("GET", "/keys/u3.json") => Reply::ok(published(3)),
+            ("GET", "/emailToUid/peter@example,com.json") => Reply::ok("\"u2\""),
+            _ => Reply::ok("null"),
+        })
+        .await
+    }
+
+    fn writes(server: &FakeFirebase) -> Vec<crate::testing::Request> {
+        server.database_requests().into_iter().filter(|request| request.method != "GET").collect()
+    }
+
+    fn recipients() -> Vec<(String, String)> {
+        vec![("peter+hermes@example.com".into(), "u2".into()), ("clark@example.com".into(), "u3".into())]
+    }
+
+    #[test]
+    fn a_key_is_made_and_published_once() {
+        run(async {
+            let stored = Arc::new(Mutex::new(Value::Null));
+            let kept = Arc::clone(&stored);
+            let server = database(move |request| {
+                assert_eq!(request.path(), "/keys/u1.json");
+                if request.method == "PUT" {
+                    *kept.lock().unwrap() = serde_json::from_str(&request.body).unwrap();
+                }
+                Reply::ok(&*kept.lock().unwrap())
+            })
+            .await;
+            let cloud = cloud(&server);
+            let made = cloud.ready().await.unwrap();
+            assert_eq!(*stored.lock().unwrap(), json!(made.public().to_text()));
+            assert_eq!(cloud.ready().await.unwrap().public(), made.public());
+            assert_eq!(writes(&server).len(), 1);
+            assert!(!server.database_requests().iter().any(|request| request.body.contains(&made.to_text()[12..40])));
+
+            cloud.reset_keys().await.unwrap();
+            let new = cloud.ready().await.unwrap();
+            assert_ne!(new.public(), made.public());
+            assert_eq!(*stored.lock().unwrap(), json!(new.public().to_text()));
+        });
+    }
+
+    #[test]
+    fn the_key_of_another_computer_is_not_replaced() {
+        run(async {
+            let server = with_keys(json!({ "-Na": from_peter("-Na", "for the other one") }), published(1), published(2)).await;
+            let without = Cloud { account: "bruce@example.com".into(), ..cloud(&server) };
+            for cloud in [&without, &cloud_of(&server, "bruce@example.com", 7)] {
+                let error = cloud.ready().await.err().unwrap().to_string();
+                assert!(error.contains("hermes key import") && error.contains("hermes key reset"), "{error}");
+                assert!(cloud.send_sealed(&private("hi"), &recipients()).await.is_err());
+                let error = cloud.collect().await.unwrap_err().to_string();
+                assert!(error.contains("wait for you") && error.contains("hermes key import"), "{error}");
+                assert!(cloud.recent(20).unwrap().is_empty());
+            }
+            assert!(writes(&server).is_empty(), "nothing is published, sent or deleted");
+
+            assert!(without.import_keys(&identity(7)).await.unwrap_err().to_string().contains("not the key"));
+            assert!(without.keys.identity().unwrap().is_none());
+            without.import_keys(&identity(1)).await.unwrap();
+            without.collect().await.unwrap();
+            assert_eq!(shown(without.recent(20).unwrap()), vec!["for the other one"]);
+        });
+    }
+
+    #[test]
+    fn a_failed_reset_keeps_the_old_key() {
+        run(async {
+            let server = database(|request| match request.method.as_str() {
+                "PUT" => Reply::Full(401, r#"{"error":"Permission denied"}"#.into()),
+                _ => Reply::ok(published(1)),
+            })
+            .await;
+            let cloud = cloud_of(&server, "bruce@example.com", 1);
+            assert!(cloud.reset_keys().await.is_err());
+            assert_eq!(cloud.ready().await.unwrap().public(), identity(1).public());
+        });
+    }
+
+    #[test]
+    fn what_is_sent_is_unreadable_there_and_readable_here() {
+        run(async {
+            let server = with_keys(Value::Null, published(1), published(2)).await;
+            let bruce = cloud_of(&server, "bruce@example.com", 1);
+            let mut message = private("meet at the harbour");
+            message.to = vec!["peter+hermes@example.com".into(), "clark+hermes@example.com".into()];
+            bruce.send_sealed(&message, &recipients()).await.unwrap();
+            let write = writes(&server).pop().unwrap();
+            for word in ["harbour", "Bruce W", "team", "protection"] {
+                assert!(!write.body.contains(word), "{word}");
+            }
+            let update: Value = serde_json::from_str(&write.body).unwrap();
+            let copies = update.as_object().unwrap();
+            assert_eq!(copies.len(), 2);
+            for (uid, number) in [("u2", 2), ("u3", 3)] {
+                let (path, copy) = copies.iter().find(|(path, _)| path.starts_with(&format!("inbox/{uid}/"))).unwrap();
+                let envelope: Envelope = serde_json::from_value(
+                    { let mut copy = copy.clone(); copy["sentAt"] = json!(1); copy }).unwrap();
+                assert_eq!((envelope.kind.as_str(), envelope.to.len()), ("chat", 2));
+                let context =
+                    SealContext { id: path.rsplit('/').next().unwrap(), from: &envelope.from_email, to: &envelope.to };
+                let content = seal::open(&identity(number), identity(1).public(), &context, &envelope.body).unwrap();
+                assert_eq!(content.body, "meet at the harbour");
+                assert_eq!((content.name.as_deref(), content.group.as_deref()), (Some("Bruce W"), Some("team")));
+            }
+            let kept = bruce.recent(1).unwrap().remove(0);
+            assert_eq!((kept.body.as_str(), kept.protection), ("meet at the harbour", Some(Protection::Sealed)));
+        });
+    }
+
+    #[test]
+    fn nothing_is_sent_unless_everyone_can_be_encrypted_to() {
+        run(async {
+            for (peters, expected) in [
+                (Value::Null, "has no encryption key yet"),
+                (json!("AAAA"), "wrong length"),
+                (published(9), "peter@example.com HAS CHANGED"),
+            ] {
+                let server = with_keys(Value::Null, published(1), peters).await;
+                let bruce = cloud_of(&server, "bruce@example.com", 1);
+                bruce.keys.see("peter@example.com", identity(2).public(), 1).unwrap();
+                let turned: Vec<_> = recipients().into_iter().rev().collect();
+                let error = bruce.send_sealed(&private("hi"), &turned).await.unwrap_err().to_string();
+                assert!(error.contains(expected), "{error}");
+                assert!(writes(&server).is_empty() && bruce.recent(9).unwrap().is_empty(), "{expected}");
+            }
+            let server = with_keys(Value::Null, published(1), published(2)).await;
+            let bruce = cloud_of(&server, "bruce@example.com", 1);
+            assert!(bruce.send(&private("hi"), &["u2".into()]).await.is_err(), "readable only when asked for");
+            assert!(server.requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn received_messages_are_opened_before_they_are_kept() {
+        run(async {
+            let mut readable = from_peter("-Nb", "");
+            readable["body"] = json!("in the open");
+            // What a message claims about itself does not count.
+            readable["protection"] = json!("sealed");
+            let mut moved = from_peter("-Nx", "moved");
+            moved["sentAt"] = json!(7);
+            let inbox = json!({ "-Na": from_peter("-Na", "secret"), "-Nb": readable, "-Nc": moved });
+            let server = with_keys(inbox, published(1), published(2)).await;
+            let bruce = cloud_of(&server, "bruce@example.com", 1);
+            bruce.collect().await.unwrap();
+            let kept = bruce.recent(20).unwrap();
+            let seen: Vec<_> = kept.iter().map(|message| message.protection.unwrap()).collect();
+            assert_eq!(seen, vec![Protection::Sealed, Protection::Plain, Protection::Locked]);
+            assert_eq!((kept[0].body.as_str(), kept[0].from_name.as_deref()), ("secret", Some("Peter")));
+            assert!(!kept[2].body.contains("moved"), "put under another ID");
+            assert_eq!(deleted(&server).len(), 3);
+            assert!(bruce.keys.of("peter@example.com").unwrap().is_some(), "his key is known from now on");
+        });
+    }
+
+    /// Whoever runs the database can write anything into it.
+    #[test]
+    fn what_a_message_says_about_itself_does_not_count() {
+        run(async {
+            let claiming = |from: &str, email: &str, kind: &str, at: i64, claim: &str| {
+                json!({ "from": from, "fromEmail": email, "to": ["bruce@example.com"], "body": "hi", "sentAt": at,
+                    "kind": kind, "protection": claim })
+            };
+            let inbox = json!({
+                "-Na": claiming("u1", "bruce@example.com", "chat", 1, "sealed"),
+                "-Nb": claiming("u2", "peter@example.com", "chat", 2, "sealed"),
+                "-Nc": claiming("u2", "peter@example.com", "accept", 3, "locked"),
+            });
+            let server = with_keys(inbox, published(1), published(2)).await;
+            let bruce = cloud_of(&server, "bruce@example.com", 1);
+            bruce.collect().await.unwrap();
+            let kept: Vec<_> = bruce.recent(9).unwrap().iter().map(|message| message.protection).collect();
+            assert_eq!(kept, vec![Some(Protection::Plain), Some(Protection::Plain), None]);
+        });
+    }
+
+    #[test]
+    fn a_message_with_a_new_key_stays_locked_until_the_key_is_confirmed() {
+        run(async {
+            let inbox = json!({ "-Na": sealed_by(9, "-Na", "it is me, new laptop", 1) });
+            let server = with_keys(inbox, published(1), published(9)).await;
+            let bruce = cloud_of(&server, "bruce@example.com", 1);
+            bruce.keys.see("peter@example.com", identity(2).public(), 1).unwrap();
+            bruce.collect().await.unwrap();
+            let kept = bruce.recent(1).unwrap().remove(0);
+            assert_eq!(kept.protection, Some(Protection::Locked));
+            assert!(bruce.reopen().await.unwrap().is_empty(), "not by itself");
+            bruce.keys.confirm("peter@example.com", identity(9).public()).unwrap();
+            assert_eq!(shown(bruce.reopen().await.unwrap()), vec!["it is me, new laptop"]);
+            assert_eq!(shown(bruce.recent(1).unwrap()), vec!["it is me, new laptop"]);
+            assert!(bruce.reopen().await.unwrap().is_empty(), "once");
+        });
+    }
+
+    #[test]
+    fn a_message_for_an_earlier_key_is_kept_locked() {
+        run(async {
+            let inbox = json!({ "-Na": sealed_by(2, "-Na", "too late", 6) });
+            let server = with_keys(inbox, published(1), published(2)).await;
+            let bruce = cloud_of(&server, "bruce@example.com", 1);
+            bruce.collect().await.unwrap();
+            assert_eq!(bruce.recent(1).unwrap()[0].protection, Some(Protection::Locked));
+        });
+    }
+
+    #[test]
+    fn the_window_opens_messages_and_says_when_it_cannot() {
+        run(async {
+            let there = put("/", json!({ "-Na": from_peter("-Na", "live") }));
+            let server = with_keys_and_stream(there).await;
+            let bruce = cloud_of(&server, "bruce@example.com", 1);
+            assert_eq!(watched(&bruce).await, vec!["live"]);
+            assert!(deleted(&server).contains(&"inbox/u1/-Na".into()));
+
+            let stranger = cloud_of(&server, "bruce@example.com", 7);
+            let mut notices = Vec::new();
+            let mut on_event = |event: WatchEvent<'_>| match event {
+                WatchEvent::Notice(text) => notices.push(text),
+                WatchEvent::Message(_) => panic!("cannot be opened here"),
+                _ => {}
+            };
+            let before = deleted(&server).len();
+            let _ = stranger.stream_once(&mut 0, &mut Backoff::new(), &mut on_event).await;
+            assert!(notices[0].contains("hermes key import"), "{notices:?}");
+            assert_eq!(deleted(&server).len(), before, "left for the computer that can");
+        });
+    }
+
+    async fn with_keys_and_stream(stream: String) -> FakeFirebase {
+        database(move |request| match (request.method.as_str(), request.path()) {
+            ("GET", "/inbox/u1.json") => Reply::ok(&stream),
+            ("GET", "/keys/u1.json") => Reply::ok(published(1)),
+            ("GET", "/keys/u2.json") => Reply::ok(published(2)),
+            _ => Reply::ok("null"),
+        })
+        .await
     }
 
     /// Answers token refreshes, and everything else with `answer`.
@@ -1094,6 +1585,7 @@ pub(crate) mod tests {
         .await
     }
 
+    /// A chat message sent as readable text.
     pub(crate) fn outgoing(body: &str) -> OutgoingMessage {
         OutgoingMessage {
             from: "alice@example.com".into(),
@@ -1105,6 +1597,8 @@ pub(crate) mod tests {
             in_reply_to: None,
             date: 0,
             kind: crate::message::Kind::Chat,
+            key: None,
+            plain: true,
         }
     }
 

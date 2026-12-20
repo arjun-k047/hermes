@@ -26,6 +26,7 @@ use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address;
 use mail_builder::headers::raw::Raw;
 use mail_parser::{HeaderName, MessageParser};
+use serde::{Deserialize, Serialize};
 
 use crate::{config, contacts};
 
@@ -39,6 +40,23 @@ pub const GROUP_HEADER: &str = "X-Hermes-Group";
 pub const SUBJECT: &str = "Hermes message";
 /// Header marking an invitation or an accepted invitation.
 pub const KIND_HEADER: &str = "X-Hermes-Kind";
+
+/// Header carrying the sender's encryption key (see [`crate::keys`]).
+pub const KEY_HEADER: &str = "X-Hermes-Key";
+/// Characters of the key on each line of its header.
+const KEY_LINE: usize = 70;
+
+/// Whether a message was encrypted on its way here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protection {
+    /// It was, and it could be opened.
+    Sealed,
+    /// It was readable on the way.
+    Plain,
+    /// It was, and it could not be opened; the text is still the sealed one.
+    Locked,
+}
 
 /// What a Hermes mail is for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,6 +109,10 @@ pub struct OutgoingMessage {
     /// Unix timestamp in seconds.
     pub date: i64,
     pub kind: Kind,
+    /// The sender's encryption key, for mail (see [`crate::keys`]).
+    pub key: Option<String>,
+    /// Send chat as readable text, because the user asked for it.
+    pub plain: bool,
 }
 
 /// A chat message read back from the mail server.
@@ -116,6 +138,11 @@ pub struct ChatMessage {
     pub hermes: bool,
     /// Always [`Kind::Chat`] for ordinary mail.
     pub kind: Kind,
+    /// The encryption key a mail carries, as sent.
+    pub key: Option<String>,
+    /// `None` for messages from versions before 0.7, and where it does not
+    /// matter, as for an invitation.
+    pub protection: Option<Protection>,
 }
 
 /// Returns the new text of a reply written in a mail app, without the quoted
@@ -193,6 +220,11 @@ pub fn build(message: &OutgoingMessage) -> Result<Vec<u8>> {
     if let Some(kind) = message.kind.header_value() {
         builder = builder.header(KIND_HEADER, Raw::new(kind));
     }
+    if let Some(key) = &message.key {
+        // Mail limits the length of a line; a header goes on in indented ones.
+        let lines: Vec<&str> = key.as_bytes().chunks(KEY_LINE).filter_map(|line| std::str::from_utf8(line).ok()).collect();
+        builder = builder.header(KEY_HEADER, Raw::new(lines.join("\r\n ")));
+    }
     if let Some(parent) = &message.in_reply_to {
         builder = builder.in_reply_to(parent.as_str());
     }
@@ -247,7 +279,15 @@ pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
         _ => Kind::Chat,
     };
 
+    let key = mail
+        .headers()
+        .get(KEY_HEADER)
+        .and_then(|header| std::str::from_utf8(header.raw_value()).ok())
+        .map(|value| value.split_whitespace().collect());
+
     Some(ChatMessage {
+        key,
+        protection: None,
         from,
         from_name,
         to,
@@ -276,6 +316,8 @@ mod tests {
             in_reply_to: Some("earlier-0@hermes.example.com".into()),
             date: 1_797_500_000,
             kind: Kind::Chat,
+            key: None,
+            plain: false,
         }
     }
 

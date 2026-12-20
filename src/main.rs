@@ -15,6 +15,8 @@
 //!   groups; `hermes add` also sends the new friend an invitation,
 //! - `hermes invite`, `hermes requests`, `hermes accept` and `hermes ignore`
 //!   handle invitations and chat requests (see [`invite`]),
+//! - `hermes verify <friend>` and `hermes key` check and manage encryption
+//!   keys (see [`keys`]),
 //! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
 //!   or an address's saved app password and default-account setting.
 
@@ -28,9 +30,11 @@ mod contacts;
 mod firebase;
 mod history;
 mod invite;
+mod keys;
 mod message;
 #[cfg(test)]
 mod rules;
+mod seal;
 mod secrets;
 mod style;
 #[cfg(test)]
@@ -47,7 +51,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::carrier::{Carrier, Delivery};
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, KeyAction};
 use crate::config::Settings;
 use crate::message::OutgoingMessage;
 use crate::style::Style;
@@ -100,9 +104,11 @@ fn run(cli: Cli) -> Result<()> {
         Command::Setup { name, firebase: false, make_default, .. } => {
             setup(&account, name.as_deref(), *make_default, &mut settings, path)
         }
-        Command::Send { to, message } => {
-            runtime()?.block_on(send(&account, &settings, to, &Command::message_text(message)))
+        Command::Send { to, plain, message } => {
+            runtime()?.block_on(send(&account, &settings, to, &Command::message_text(message), *plain))
         }
+        Command::Verify { friend } => runtime()?.block_on(verify(&account, &settings, friend)),
+        Command::Key { action } => runtime()?.block_on(key(&account, &settings, *action)),
         Command::Inbox { limit } => runtime()?.block_on(inbox(&account, &settings, *limit)),
         Command::Watch { quiet, all } => runtime()?.block_on(watch(&account, &settings, path, !*quiet, *all)),
         Command::Invite => {
@@ -582,10 +588,13 @@ fn setup_firebase(
     println!("{email} is verified.");
 
     secrets::store_token(&secrets::firebase_entry_for(account)?, &tokens.refresh_token)?;
-    let cloud = cloud::Cloud::open(project, account)?
+    let cloud = cloud::Cloud::open(project, account, carrier::open_keys(account)?)?
         .context("the sign-in was saved but could not be read back from the keyring")?;
     let found = rt.block_on(async {
         cloud.register().await?;
+        if let Err(error) = cloud.ready().await {
+            eprintln!("warning: you cannot send or read encrypted messages here yet: {error:#}");
+        }
         cloud.sync_contacts(&contacts::friend_addresses(settings)).await
     })?;
 
@@ -683,22 +692,123 @@ fn outgoing_message(account: &str, settings: &Settings, recipients: &contacts::R
         in_reply_to: None,
         date: unix_now(),
         kind: message::Kind::Chat,
+        key: None,
+        plain: false,
     }
 }
 
-/// Sends `body` from `account` to the recipients named in `to`.
-async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Result<()> {
+/// Sends `body` from `account` to the recipients named in `to`, encrypted
+/// unless `plain` is set.
+async fn send(account: &str, settings: &Settings, to: &str, body: &str, plain: bool) -> Result<()> {
     if body.trim().is_empty() {
         bail!("the message is empty; nothing was sent");
     }
     let recipients = contacts::resolve_recipients(settings, to)?;
-    let outgoing = outgoing_message(account, settings, &recipients, body);
+    let outgoing = OutgoingMessage { plain, ..outgoing_message(account, settings, &recipients, body) };
     let delivery = Carrier::open(account, settings)?.send(&outgoing).await?;
+    let sent = if plain { "Sent, not encrypted," } else { "Sent" };
     match &recipients.group {
-        Some(group) => println!("Sent to group {group} ({}).", delivery_summary(&delivery)),
-        None => println!("Sent to {}.", delivery_summary(&delivery)),
+        Some(group) => println!("{sent} to group {group} ({}).", delivery_summary(&delivery)),
+        None => println!("{sent} to {}.", delivery_summary(&delivery)),
     }
     Ok(())
+}
+
+/// The address `friend`, a nickname or an address, stands for.
+fn one_person(settings: &Settings, friend: &str, shown_names: &contacts::ShownNames) -> Result<String> {
+    let recipients = contacts::resolve_recipients_with(settings, friend, shown_names)?;
+    match recipients.addresses.as_slice() {
+        [address] if recipients.group.is_none() => Ok(config::base_address(address)),
+        _ => bail!("keys are compared with one person at a time; {friend} is not one friend or address"),
+    }
+}
+
+/// The lines that show a safety number, and what to make of it.
+fn safety_lines(friend: &str, address: &str, safety: &carrier::Safety) -> Vec<String> {
+    let groups: Vec<&str> = safety.number.split(' ').collect();
+    let mut lines = vec![format!("Safety number for you and {friend} ({address}):")];
+    lines.extend(groups.chunks(4).map(|groups| format!("    {}", groups.join(" "))));
+    if safety.changed {
+        lines.push(format!(
+            "THE KEY OF {friend} HAS CHANGED. They may have set up Hermes again, or somebody may be trying to read along."
+        ));
+    }
+    lines.push(if safety.checked {
+        "You have confirmed this number before.".to_owned()
+    } else {
+        format!(
+            "Compare it with {friend} on a call or in person, not over Hermes. If both of you see the same number, \
+             nobody else can read your messages."
+        )
+    });
+    lines
+}
+
+/// Shows the safety number for a friend and asks whether it matches.
+async fn verify(account: &str, settings: &Settings, friend: &str) -> Result<()> {
+    let address = one_person(settings, friend, &contacts::ShownNames::default())?;
+    let carrier = Carrier::open(account, settings)?;
+    let safety = carrier.safety(&address).await?;
+    safety_lines(friend, &address, &safety).iter().for_each(|line| println!("{line}"));
+    if safety.checked {
+        return Ok(());
+    }
+    if !confirm("Is the number the same on their side?")? {
+        println!("Not confirmed.");
+        return Ok(());
+    }
+    let opened = carrier.confirm(&address, &safety.keys).await?;
+    println!("Confirmed. Hermes tells you if the key of {friend} ever changes.");
+    print_opened(&opened, settings, account);
+    Ok(())
+}
+
+/// Prints messages that could not be opened when they arrived.
+fn print_opened(opened: &[message::ChatMessage], settings: &Settings, account: &str) {
+    for message in opened.iter().filter(|message| watch::shown_in_inbox(message, settings, account)) {
+        println!("{}", view::inbox_line_styled(message, settings, account, Style::detect()));
+    }
+}
+
+/// Prints, imports or replaces the encryption key of `account`.
+async fn key(account: &str, settings: &Settings, action: KeyAction) -> Result<()> {
+    let carrier = Carrier::open(account, settings)?;
+    match action {
+        KeyAction::Export => {
+            let identity = carrier.identity().await?;
+            eprintln!(
+                "This is the secret key of {account}. Anyone who has it can read your messages and write in your name, \
+                 so do not send it to anyone. On your other computer, run `hermes key import` and paste it."
+            );
+            println!("{}", *identity.to_text());
+        }
+        KeyAction::Import => {
+            let text = rpassword::prompt_password("Key from `hermes key export` (not shown): ");
+            let text = zeroize::Zeroizing::new(text.context("could not read the key")?);
+            let opened = carrier.import_keys(&seal::Identity::from_text(&text)?).await?;
+            println!("The key is saved in the system keyring. This computer now reads and sends as {account}.");
+            print_opened(&opened, settings, account);
+        }
+        KeyAction::Reset => {
+            println!(
+                "This makes a new key for {account}. Messages on their way to you can then not be opened, your other \
+                 computers need the new key, and friends are told that your key changed and should compare numbers again."
+            );
+            if !confirm("Make a new key?")? {
+                bail!("not confirmed; the key stays as it was");
+            }
+            carrier.reset_keys().await?;
+            println!("{account} has a new key. Compare numbers with your friends again: `hermes verify <friend>`.");
+        }
+    }
+    Ok(())
+}
+
+/// Makes sure friends can encrypt to this account, or says why they cannot.
+async fn warn_unless_ready(carrier: &Carrier) {
+    if let Err(error) = carrier.identity().await {
+        eprintln!("warning: you cannot send or read encrypted messages here yet: {error:#}");
+    }
 }
 
 /// Prints up to `limit` of the most recent chat messages for `account`, oldest first.
@@ -709,6 +819,7 @@ async fn send(account: &str, settings: &Settings, to: &str, body: &str) -> Resul
 async fn inbox(account: &str, settings: &Settings, limit: usize) -> Result<()> {
     let criteria = watch::chat_criteria(&contacts::friend_addresses(settings));
     let carrier = Carrier::open(account, settings)?;
+    warn_unless_ready(&carrier).await;
     let found = carrier.recent(limit, &criteria).await?;
     let pending = carrier.requests_among(&found, settings, account)?;
     let messages: Vec<_> = found
@@ -756,6 +867,7 @@ async fn watch(
     old_all_flag: bool,
 ) -> Result<()> {
     let carrier = Carrier::open(account, settings)?;
+    warn_unless_ready(&carrier).await;
     // First, while friends' invitations are still there to be read: accepting
     // them below answers those.
     carrier.collect().await;
@@ -828,6 +940,7 @@ async fn watch(
                 }
             }
         }
+        watch::WatchEvent::Notice(text) => console.error(&view::clean(&text)),
         watch::WatchEvent::Disconnected { error, retry_in } => {
             console.error(&format!(
                 "Connection lost: {}. Reconnecting in {} s.",
@@ -911,8 +1024,11 @@ fn earlier(window: &Window<'_>, interactive: bool) -> Result<(i64, Vec<String>)>
 /// Problems with a single line, such as an unknown nickname, an invalid
 /// friend or a failed send, are printed and do not stop the window.
 async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
-    let Window { carrier, account, settings, requests, shown_names, reply_to, path, console, style } = *window;
+    let Window { account, settings, requests, shown_names, reply_to, path, console, .. } = *window;
     let mut target: Option<String> = None;
+    // Whose safety number was shown last, and for which keys, so that only
+    // what the user has seen can be confirmed.
+    let mut compared: Option<(String, seal::PublicKeys)> = None;
     while let Some(line) = lines.recv().await {
         let input = match chat::parse_line(&line, target.as_deref()) {
             // /r is a send to the people of the last message shown.
@@ -999,29 +1115,12 @@ async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::Unbounde
                 }
             }
             chat::Input::ListFriends => console.lines(view::friends_listing(&settings.borrow())),
-            chat::Input::Send { to, body } => {
-                // Resolve and build under a short borrow; the send itself awaits
-                // without holding it, so the watcher can read the settings meanwhile.
-                let prepared = {
-                    let settings = settings.borrow();
-                    contacts::resolve_recipients_with(&settings, &to, &shown_names.borrow())
-                        .map(|recipients| (outgoing_message(account, &settings, &recipients, &body), recipients))
-                };
-                let (outgoing, recipients) = match prepared {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        console.error(&format!("error: {error:#}"));
-                        continue;
-                    }
-                };
-                match carrier.send(&outgoing).await {
-                    Ok(_) => {
-                        let date = mail_parser::DateTime::from_timestamp(outgoing.date).to_rfc3339();
-                        let settings = settings.borrow();
-                        let group = recipients.group.as_deref();
-                        let addresses = &recipients.addresses;
-                        console.line(&view::sent_line_styled(&settings, addresses, group, &body, &date, style));
-                    }
+            chat::Input::Send { to, body } => send_line(window, &to, &body, false).await,
+            chat::Input::SendPlain { to, body } => send_line(window, &to, &body, true).await,
+            chat::Input::Verify { friend, confirmed } => {
+                let shown = compared.take();
+                match verify_line(window, &friend, confirmed, shown).await {
+                    Ok(now) => compared = now,
                     Err(error) => console.error(&format!("error: {error:#}")),
                 }
             }
@@ -1029,6 +1128,65 @@ async fn chat_input(window: &Window<'_>, lines: &mut tokio::sync::mpsc::Unbounde
             chat::Input::Reply(_) => unreachable!("turned into a send above"),
         }
     }
+}
+
+/// Sends a typed message and shows it in the window, or why it was not sent.
+async fn send_line(window: &Window<'_>, to: &str, body: &str, plain: bool) {
+    let Window { carrier, account, settings, shown_names, console, style, .. } = *window;
+    // Resolve and build under a short borrow; the send itself awaits without
+    // holding it, so the watcher can read the settings meanwhile.
+    let prepared = {
+        let settings = settings.borrow();
+        contacts::resolve_recipients_with(&settings, to, &shown_names.borrow())
+            .map(|recipients| (outgoing_message(account, &settings, &recipients, body), recipients))
+    };
+    let sent = match prepared {
+        Ok((outgoing, recipients)) => {
+            let outgoing = OutgoingMessage { plain, ..outgoing };
+            carrier.send(&outgoing).await.map(|_| (outgoing.date, recipients))
+        }
+        Err(error) => Err(error),
+    };
+    match sent {
+        Ok((date, recipients)) => {
+            let date = mail_parser::DateTime::from_timestamp(date).to_rfc3339();
+            let (group, addresses) = (recipients.group.as_deref(), &recipients.addresses);
+            let line = view::sent_line_styled(&settings.borrow(), addresses, group, body, &date, style);
+            console.line(&if plain { view::not_encrypted(&line, style) } else { line });
+        }
+        Err(error) => console.error(&format!("error: {error:#}")),
+    }
+}
+
+/// Shows the safety number for `friend` in the window, or confirms the one
+/// that was `shown`. Returns what is shown now.
+async fn verify_line(
+    window: &Window<'_>,
+    friend: &str,
+    confirmed: bool,
+    shown: Option<(String, seal::PublicKeys)>,
+) -> Result<Option<(String, seal::PublicKeys)>> {
+    let Window { carrier, account, settings, shown_names, console, style, .. } = *window;
+    let address = one_person(&settings.borrow(), friend, &shown_names.borrow())?;
+    if confirmed {
+        let Some((_, keys)) = shown.filter(|(shown, _)| *shown == address) else {
+            bail!("look at the number first, with /verify {friend}");
+        };
+        let opened = carrier.confirm(&address, &keys).await?;
+        console.line(&format!("Confirmed. Hermes tells you if the key of {friend} ever changes."));
+        let settings = settings.borrow();
+        for message in opened.iter().filter(|message| watch::should_show(message, &settings, account)) {
+            console.line(&view::inbox_line_styled(message, &settings, account, style));
+        }
+        return Ok(None);
+    }
+    let safety = carrier.safety(&address).await?;
+    console.lines(safety_lines(friend, &address, &safety));
+    if safety.checked {
+        return Ok(None);
+    }
+    console.line(&format!("If it is the same on their side, type /verify {friend} yes."));
+    Ok(Some((address, safety.keys)))
 }
 
 /// Sends an invitation or acceptance to `address` from the watch window and
@@ -1069,12 +1227,13 @@ mod tests {
 
     use super::{
         Removal, Window, chat_input, earlier, notice, outgoing_message, refuse_own_address, removal_summary, remove,
-        save_acceptance, save_friend, save_group, save_ignored, send,
+        safety_lines, save_acceptance, save_friend, save_group, save_ignored, send, verify_line,
     };
-    use crate::carrier::Carrier;
-    use crate::cloud::tests::{cloud, database, run};
+    use crate::carrier::{Carrier, Safety};
+    use crate::cloud::tests::{cloud, cloud_of, database, published, run};
     use crate::config::Settings;
     use crate::message::{self, ChatMessage};
+    use crate::seal::{self, tests::identity};
     use crate::style::Style;
     use crate::testing::{FakeFirebase, Reply};
     use crate::{chat, console, contacts, view, watch};
@@ -1102,6 +1261,8 @@ mod tests {
             date: None,
             hermes: true,
             kind: message::Kind::Chat,
+            key: None,
+            protection: None,
         }
     }
 
@@ -1296,8 +1457,9 @@ mod tests {
 
     /// Runs `lines` through the chat window's handler for alice, against
     /// `server`, and returns the settings and default reply afterwards.
+    /// Her keys are 1, and everyone else's are 2.
     async fn type_lines(server: &FakeFirebase, settings: Settings, path: &std::path::Path, lines: &[&str]) -> Settings {
-        let carrier = Carrier { cloud: Some(cloud(server)), gmail: None };
+        let carrier = Carrier { cloud: Some(cloud_of(server, "alice@example.com", 1)), gmail: None };
         let settings = RefCell::new(settings);
         let (requests, shown_names) = (RefCell::default(), RefCell::default());
         let reply_to = RefCell::new(None);
@@ -1322,15 +1484,76 @@ mod tests {
         settings.into_inner()
     }
 
-    /// The texts of the messages the server was asked to store, in order.
+    /// The texts of the messages the server was asked to store, in order,
+    /// opened with the keys of their recipient.
     fn stored(server: &FakeFirebase) -> Vec<String> {
         let writes = server.database_requests().into_iter().filter(|request| request.method == "PATCH");
         writes
             .map(|write| {
                 let update: serde_json::Value = serde_json::from_str(&write.body).unwrap();
-                update.as_object().unwrap().values().next().unwrap()["body"].as_str().unwrap().to_owned()
+                let (path, message) = update.as_object().unwrap().iter().next().unwrap();
+                let to: Vec<String> = serde_json::from_value(message["to"].clone()).unwrap();
+                let context = seal::Context { id: path.rsplit('/').next().unwrap(), from: "alice@example.com", to: &to };
+                let body = message["body"].as_str().unwrap();
+                if !seal::is_sealed(body) {
+                    return format!("readable: {body}");
+                }
+                seal::open(&identity(2), identity(1).public(), &context, body).unwrap().body
             })
             .collect()
+    }
+
+    /// Everyone but alice (`u1`) is `u2` in this directory.
+    fn everyone(request: &crate::testing::Request) -> Reply {
+        match request.path() {
+            "/keys/u1.json" => Reply::ok(published(1)),
+            "/keys/u2.json" => Reply::ok(published(2)),
+            _ => Reply::ok("\"u2\""),
+        }
+    }
+
+    #[test]
+    fn a_number_is_confirmed_only_after_it_was_shown() {
+        let path = temp_config("verify");
+        let settings = two_friends(&path);
+        run(async {
+            let server = database(everyone).await;
+            let carrier = Carrier { cloud: Some(cloud_of(&server, "alice@example.com", 1)), gmail: None };
+            let (settings, console) = (RefCell::new(settings), console::Console::plain());
+            let (requests, shown_names, reply_to) = (RefCell::default(), RefCell::default(), RefCell::default());
+            let window = Window {
+                carrier: &carrier,
+                account: "alice@example.com",
+                settings: &settings,
+                requests: &requests,
+                shown_names: &shown_names,
+                reply_to: &reply_to,
+                path: None,
+                console: &console,
+                style: Style::PLAIN,
+            };
+            assert!(verify_line(&window, "bob", true, None).await.is_err());
+            let shown = verify_line(&window, "bob", false, None).await.unwrap();
+            assert_eq!(shown.as_ref().unwrap().0, "bob@example.com");
+            assert!(verify_line(&window, "erin", true, shown.clone()).await.is_err(), "shown for somebody else");
+            assert!(!carrier.safety("bob@example.com").await.unwrap().checked);
+            assert_eq!(verify_line(&window, "bob", true, shown).await.unwrap(), None);
+            assert!(carrier.safety("bob@example.com").await.unwrap().checked);
+            assert!(verify_line(&window, "bob,erin", false, None).await.is_err(), "one at a time");
+        });
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_changed_key_is_announced_loudly() {
+        let number = seal::safety_number(("bruce@example.com", identity(1).public()), ("peter@example.com", identity(2).public()));
+        let safety = Safety { number: number.clone(), keys: identity(2).public().clone(), checked: false, changed: true };
+        let text = safety_lines("peter", "peter@example.com", &safety).join("\n");
+        assert!(text.contains("HAS CHANGED") && text.contains("not over Hermes"), "{text}");
+        assert!(text.contains(&number[..23]), "{text}");
+        let safety = Safety { checked: true, changed: false, ..safety };
+        let text = safety_lines("peter", "peter@example.com", &safety).join("\n");
+        assert!(text.contains("confirmed this number before") && !text.contains("CHANGED"), "{text}");
     }
 
     #[test]
@@ -1338,15 +1561,16 @@ mod tests {
         let path = temp_config("window");
         let settings = two_friends(&path);
         run(async {
-            let server = database(|_| Reply::ok("\"u2\"")).await;
+            let server = database(everyone).await;
             let too_long = format!("bob {}", "x".repeat(4001));
             let lines = [
                 "nobody hi", "/r too early", "/to nobody", "/group bob erin", "/add alice alice+x@example.com",
                 "/add bob", "/ignore bob@example.com", "/accept bob@example.com", too_long.as_str(), "bob", "/nonsense",
-                "bob still works", "/quit", "bob after quitting",
+                "/verify nobody", "/verify bob yes", "/plain bob", "bob still works", "/plain bob in the open", "/quit",
+                "bob after quitting",
             ];
             let after = type_lines(&server, settings.clone(), &path, &lines).await;
-            assert_eq!(stored(&server), vec!["still works"]);
+            assert_eq!(stored(&server), vec!["still works", "readable: in the open"]);
             assert_eq!(after, settings, "nothing was saved");
         });
         assert_eq!(Settings::load(&path).unwrap(), settings);
@@ -1388,7 +1612,7 @@ mod tests {
             };
             let (position, lines) = earlier(&window, true).unwrap();
             assert_eq!(lines.len(), 2, "{lines:?}");
-            assert!(lines[0].ends_with("bob: missed you") && lines[1].contains("/accept erin@example.com"), "{lines:?}");
+            assert!(lines[0].ends_with("bob (not encrypted): missed you") && lines[1].contains("/accept erin@example.com"), "{lines:?}");
             assert_eq!(position, 3, "all three are in the history, so none is news");
             assert_eq!(reply_to.borrow().as_deref(), Some("bob@example.com"), "/r works at once");
             assert_eq!(requests.borrow().len(), 1, "not announced a second time");
@@ -1408,7 +1632,7 @@ mod tests {
                 "PATCH" if writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
                     Reply::Full(401, r#"{"error":"Permission denied"}"#.into())
                 }
-                _ => Reply::ok("\"u2\""),
+                _ => everyone(request),
             })
             .await;
             type_lines(&server, settings, &path, &["/to bob", "one", "two"]).await;
@@ -1421,7 +1645,8 @@ mod tests {
     fn an_empty_message_is_refused_before_anything_is_opened() {
         run(async {
             for body in ["", "  ", "\n\t"] {
-                let error = send("alice@example.com", &Settings::default(), "bob@example.com", body).await.unwrap_err();
+                let sent = send("alice@example.com", &Settings::default(), "bob@example.com", body, false).await;
+                let error = sent.unwrap_err();
                 assert!(error.to_string().contains("empty"), "{error}");
             }
         });

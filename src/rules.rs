@@ -23,10 +23,11 @@ use cases::{Case, NEW_ID, NOW, Op, fixture, message, user};
 use engine::{Database, Expr, Node, Reading, Rules};
 
 use crate::cloud::Cloud;
-use crate::cloud::tests::{cloud, database, outgoing, run};
+use crate::cloud::tests::{cloud, database, outgoing, private, run};
 use crate::firebase::{self, Envelope};
 use crate::invite::{accept_text, invite_text};
 use crate::message::Kind;
+use crate::seal::{self, Content, Context, tests::identity};
 use crate::testing::{FakeFirebase, Reply, Request};
 
 const FILE: &str = include_str!("../firebase/database.rules.json");
@@ -103,6 +104,8 @@ fn the_kinds_and_limits_of_the_client_are_those_of_the_rules() {
     for limit in [firebase::MAX_BODY_LEN, firebase::MAX_FROM_NAME_LEN] {
         assert!(FILE.contains(&format!("length <= {limit}")), "{limit}");
     }
+    assert!(FILE.contains(&format!("length <= {}", firebase::MAX_SEALED_LEN)));
+    assert!(FILE.contains(&format!("length === {}", crate::seal::PUBLIC_TEXT_LEN)));
     assert_eq!(firebase::MAX_RECIPIENTS, 50, "the rules allow the indexes 0 to 49");
 }
 
@@ -146,6 +149,7 @@ fn messages_built_by_the_client_are_accepted() {
             body,
             sent_at: 0,
             kind: firebase::kind_name(kind).into(),
+            protection: None,
         };
         let update = firebase::fan_out(&envelope, &firebase::push_id(NOW, [9; 12]), &["bob".to_owned()]);
         let write = Op::Write(update.as_object().unwrap().clone().into_iter().collect());
@@ -153,6 +157,56 @@ fn messages_built_by_the_client_are_accepted() {
             assert!(write.allowed(&rules, &fixture(), &user("alice"), reading), "{kind:?}, {reading:?}");
         }
     }
+}
+
+/// The longest text, name and group a message may have, encrypted.
+#[test]
+fn the_longest_encrypted_message_is_accepted() {
+    let rules = Rules::parse(FILE);
+    let to = vec!["bob@example.com".to_owned()];
+    let context = Context { id: NEW_ID, from: "alice@example.com", to: &to };
+    // Characters of one UTF-16 unit that take three bytes, and names that take the most.
+    let content = Content { name: Some("\u{1f600}".repeat(40)), group: Some("g".repeat(32)), body: "\u{d06}".repeat(4000) };
+    let sealed = seal::seal(&identity(1), identity(2).public(), &context, &content).unwrap();
+    assert!(sealed.len() > 17_000 && sealed.len() <= firebase::MAX_SEALED_LEN, "{}", sealed.len());
+    let mut stored = message("alice");
+    stored["body"] = json!(sealed);
+    let write = Op::Write(vec![(format!("inbox/bob/{NEW_ID}"), stored)]);
+    for reading in Reading::all() {
+        assert!(write.allowed(&rules, &fixture(), &user("alice"), reading), "{reading:?}");
+    }
+}
+
+/// Keys, sending and the first answer, with the real rules in between.
+#[test]
+fn encrypted_chat_works_under_the_rules() {
+    run(async {
+        let (stored, server, mut cloud) = under_the_rules(json!({
+            "emailToUid": { "bob@example,com": "u2" },
+            "contacts": { "u2": { "u1": true } },
+            "keys": { "u2": identity(2).public().to_text() },
+        }))
+        .await;
+        let own = cloud.ready().await.unwrap();
+        assert_eq!(stored.lock().unwrap().at("keys/u1").unwrap().to_json(), json!(own.public().to_text()));
+        let bob = vec![("bob@example.com".to_owned(), "u2".to_owned())];
+        cloud.send_sealed(&private("hello"), &bob).await.unwrap();
+        assert_eq!(count(&stored, "inbox/u2"), 1);
+        assert!(!stored.lock().unwrap().at("inbox/u2").unwrap().to_json().to_string().contains("hello"));
+        cloud.reset_keys().await.unwrap();
+        assert_ne!(stored.lock().unwrap().at("keys/u1").unwrap().to_json(), json!(own.public().to_text()));
+        cloud.accept_contact("u2", "bob@example.com").await.unwrap();
+
+        // Under the rules of 0.6 there is no place for keys, so nothing is sent.
+        let old = Reply::Full(401, r#"{"error":"Permission denied"}"#.into());
+        let Reply::Full(status, body) = old else { unreachable!() };
+        let closed = database(move |_| Reply::Full(status, body.clone())).await;
+        cloud = crate::cloud::tests::cloud(&closed);
+        let error = format!("{:#}", cloud.send_sealed(&private("hello"), &bob).await.unwrap_err());
+        assert!(error.contains("encryption key") && error.contains("Permission denied"), "{error}");
+        assert!(closed.database_requests().iter().all(|request| request.method == "GET"));
+        drop(server);
+    });
 }
 
 /// Answers the client's requests from a database in memory, signed in as
@@ -235,6 +289,7 @@ fn the_client_works_under_the_rules_from_sign_up_to_deletion() {
         }))
         .await;
         cloud.register().await.unwrap();
+        cloud.ready().await.unwrap();
         assert_eq!(cloud.uid_for("bob+hermes@example.com").await.unwrap().as_deref(), Some("u2"));
         cloud.collect().await.unwrap();
         assert_eq!((count(&stored, "inbox/u1"), count(&stored, "sent/u1")), (1, 0), "only the invitation waits");
@@ -256,7 +311,8 @@ fn the_client_works_under_the_rules_from_sign_up_to_deletion() {
         assert_eq!(count(&stored, "contacts/u1"), 0);
         cloud.accept_contact("u2", "bob@example.com").await.unwrap();
         let late = json!({ "-Nlate": stored_message("u2", "chat", 9) });
-        let whole = json!({ "inbox": { "u1": late, "u2": {} }, "contacts": { "u1": { "u2": true } }, "emailToUid": { "alice@example,com": "u1" } });
+        let whole = json!({ "inbox": { "u1": late, "u2": {} }, "contacts": { "u1": { "u2": true } },
+            "keys": { "u1": "A".repeat(1622) }, "emailToUid": { "alice@example,com": "u1" } });
         *stored.lock().unwrap() = Database::from_json(&whole, NOW);
         assert_eq!(cloud.delete_data().await.unwrap(), 1);
         assert_eq!(*stored.lock().unwrap(), Database::default(), "nothing of alice is left");

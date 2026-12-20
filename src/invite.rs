@@ -244,6 +244,8 @@ mod tests {
             date: Some(date.into()),
             hermes: true,
             kind: Kind::Invite,
+            key: None,
+            protection: None,
         }
     }
 

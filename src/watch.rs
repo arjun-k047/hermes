@@ -42,6 +42,8 @@ pub enum WatchEvent<'a> {
     Message(&'a ChatMessage),
     /// The connection failed; the loop reconnects after `retry_in`.
     Disconnected { error: String, retry_in: Duration },
+    /// Something the user should know; watching goes on.
+    Notice(String),
 }
 
 /// Reconnect delays that double from five seconds up to one minute.
@@ -243,6 +245,8 @@ mod tests {
             date: None,
             hermes: true,
             kind: Kind::Chat,
+            key: None,
+            protection: None,
         }
     }
 

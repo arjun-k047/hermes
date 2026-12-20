@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::base_address;
-use crate::message::{ChatMessage, Kind};
+use crate::message::{ChatMessage, Kind, Protection};
 
 /// Web API key built into this binary, if it was built with one
 /// (`HERMES_FIREBASE_API_KEY` at build time); the settings file overrides it.
@@ -44,6 +44,10 @@ const PUSH_CHARS: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghij
 
 /// Longest message body the security rules accept.
 pub const MAX_BODY_LEN: usize = 4000;
+/// Longest sealed message the security rules accept as a body. A text of
+/// [`MAX_BODY_LEN`] with the longest name and group stays below it.
+#[cfg(test)]
+pub const MAX_SEALED_LEN: usize = 18_000;
 /// Longest sender name the security rules accept, in UTF-16 units.
 pub const MAX_FROM_NAME_LEN: usize = 40;
 /// Most recipients the security rules accept in one message.
@@ -385,13 +389,18 @@ pub struct Envelope {
     pub sent_at: i64,
     /// `chat`, `invite` or `accept`.
     pub kind: String,
+    /// Whether the message was encrypted on the way. Noted on this computer
+    /// for the history; what a received message says about itself is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<Protection>,
 }
 
 impl Envelope {
     /// The JSON written for this message, with `sentAt` left for the server
     /// to fill in, so the time cannot be forged by the sender's clock.
     pub fn write_value(&self) -> Value {
-        let mut value = serde_json::to_value(self).expect("an envelope always serialises");
+        let sent = Envelope { protection: None, ..self.clone() };
+        let mut value = serde_json::to_value(sent).expect("an envelope always serialises");
         value["sentAt"] = json!({ ".sv": "timestamp" });
         value
     }
@@ -413,6 +422,8 @@ impl Envelope {
             date,
             hermes: true,
             kind: Kind::from_header(&self.kind),
+            key: None,
+            protection: self.protection,
         }
     }
 }
@@ -429,6 +440,12 @@ pub fn fan_out(envelope: &Envelope, id: &str, recipient_uids: &[String]) -> Valu
     let id = if envelope.kind == kind_name(Kind::Invite) { &envelope.from } else { id };
     let value = envelope.write_value();
     Value::Object(recipient_uids.iter().map(|uid| (format!("inbox/{uid}/{id}"), value.clone())).collect())
+}
+
+/// Builds the multi-path update that delivers as `id` a different envelope to
+/// each recipient, given with their user IDs.
+pub fn fan_out_each(envelopes: &[(String, Envelope)], id: &str) -> Value {
+    Value::Object(envelopes.iter().map(|(uid, envelope)| (format!("inbox/{uid}/{id}"), envelope.write_value())).collect())
 }
 
 /// Builds the multi-path update that deletes `ids` from a folder of `uid`.
@@ -556,6 +573,7 @@ mod tests {
             body: "hello".into(),
             sent_at: 1_797_500_000_000,
             kind: "chat".into(),
+            protection: None,
         }
     }
 
@@ -626,6 +644,8 @@ mod tests {
         assert_eq!(value["fromEmail"], "alice@example.com");
         assert_eq!(value["kind"], "chat");
         assert!(value.get("group").is_none(), "absent fields are not written");
+        let noted = Envelope { protection: Some(Protection::Sealed), ..envelope() };
+        assert_eq!(noted.write_value(), value, "a note for this computer stays here");
     }
 
     #[test]

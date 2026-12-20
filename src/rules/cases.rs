@@ -95,6 +95,7 @@ pub fn fixture() -> Database {
     Database::from_json(
         &json!({
             "emailToUid": { "alice@example,com": "alice", "bob@example,com": "bob" },
+            "keys": { "bob": "B".repeat(1622) },
             "contacts": { "alice": { "bob": true }, "bob": { "alice": true, "dave": false } },
             "inbox": { "bob": { OLD_ID: stored, ODD_ID: stored, "erin": waiting }, "alice": { OLD_ID: to_alice } },
             "sent": { "alice": { OLD_ID: stored, ODD_ID: stored } },
@@ -134,6 +135,7 @@ pub fn all() -> Vec<Case> {
     reading(&mut table);
     elsewhere(&mut table);
     addresses(&mut table);
+    keys(&mut table);
     contacts(&mut table);
     delivery(&mut table);
     changing_and_deleting(&mut table);
@@ -220,6 +222,34 @@ fn addresses(table: &mut Table) {
     table.write(false, "an address that is not plain ASCII", tail, "emailToUid/x\u{e9}@example,com", json!("carol"));
     let no_email = json!({ "uid": "carol", "token": { "email_verified": true } });
     table.write(false, "registering without an address", no_email, new, json!("carol"));
+}
+
+/// Public keys, which everyone may read and only their owner may write.
+fn keys(table: &mut Table) {
+    let key = "aZ09_-".repeat(271)[..1622].to_owned();
+    table.read(true, "reading someone's key", user("carol"), "keys/bob");
+    table.read(false, "reading a key unverified", unverified("carol"), "keys/bob");
+    table.read(false, "reading a key without signing in", Value::Null, "keys/bob");
+    table.read(false, "listing every key", user("alice"), "keys");
+    table.write(true, "publishing one's key", user("alice"), "keys/alice", json!(key));
+    table.write(true, "replacing one's key", user("bob"), "keys/bob", json!(key));
+    table.write(true, "deleting one's key", user("bob"), "keys/bob", Value::Null);
+    table.write(false, "publishing a key for someone else", user("carol"), "keys/alice", json!(key));
+    table.write(false, "replacing a friend's key", user("alice"), "keys/bob", json!(key));
+    table.write(false, "deleting a friend's key", user("alice"), "keys/bob", Value::Null);
+    table.write(false, "publishing a key unverified", unverified("alice"), "keys/alice", json!(key));
+    table.write(false, "publishing a key without signing in", Value::Null, "keys/alice", json!(key));
+    table.write(false, "a key one too short", user("alice"), "keys/alice", json!(key[1..]));
+    table.write(false, "a key one too long", user("alice"), "keys/alice", json!(format!("{key}A")));
+    for (what, odd) in [("a plus sign at the start", format!("+{}", &key[1..])), ("a slash at the end", format!("{}/", &key[1..])),
+        ("a line break at the end", format!("{}\n", &key[1..]))] {
+        table.write(false, format!("a key with {what}"), user("alice"), "keys/alice", json!(odd));
+    }
+    for value in [json!(true), json!(1622), json!({ "x": key }), json!([key])] {
+        table.write(false, format!("{value:.30} as a key"), user("alice"), "keys/alice", value.clone());
+    }
+    table.write(false, "a priority on a key", user("alice"), "keys/alice", json!({ ".value": key, ".priority": "x" }));
+    table.write(false, "something below a key", user("alice"), "keys/alice/x", json!(key));
 }
 
 fn contacts(table: &mut Table) {
@@ -373,6 +403,15 @@ fn fields(table: &mut Table) {
 
     table.stored(true, "the longest text", with(&chat, "body", json!("x".repeat(4000))));
     table.stored(false, "a text one too long", with(&chat, "body", json!("x".repeat(4001))));
+    let sealed = |length: usize| format!("hermes1.{}", "aZ09_-".repeat(3000)[..length - 8].to_owned());
+    table.stored(true, "an encrypted text longer than a readable one", with(&chat, "body", json!(sealed(4001))));
+    table.stored(true, "the longest encrypted text", with(&chat, "body", json!(sealed(18_000))));
+    table.stored(false, "an encrypted text one too long", with(&chat, "body", json!(sealed(18_001))));
+    for (what, text) in [("a space", format!("{} a", sealed(5000))), ("a line break at the end", format!("{}\n", sealed(5000))),
+        ("something in front", format!("x{}", sealed(5000))), ("another number", sealed(5000).replace("hermes1", "hermes2")),
+        ("a mark at the end", format!("{}.", sealed(5000)))] {
+        table.stored(false, &format!("a long encrypted text with {what}"), with(&chat, "body", json!(text)));
+    }
     table.stored(true, "a text of one character", with(&chat, "body", json!("x")));
     table.stored(true, "a text of several lines", with(&chat, "body", json!("a\n\tb \u{1f600}")));
 
@@ -500,6 +539,8 @@ fn invitations(table: &mut Table) {
     table.stored(true, "an invitation", own.clone());
     table.stored(true, "the longest invitation", with(&own, "body", json!("x".repeat(1000))));
     table.stored(false, "an invitation one too long", with(&own, "body", json!("x".repeat(1001))));
+    let sealed = format!("hermes1.{}", "a".repeat(5000));
+    table.stored(false, "a long encrypted invitation", with(&own, "body", json!(sealed)));
     table.stored(false, "an invitation naming a group", with(&own, "group", json!("team")));
     table.stored(false, "an invitation to two people", with(&own, "to", json!(["bob@example.com", "carol@example.com"])));
 }
