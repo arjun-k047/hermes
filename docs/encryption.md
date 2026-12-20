@@ -14,7 +14,7 @@ wrong about this would hurt someone.
 | Who | What they can do |
 |---|---|
 | Google, or whoever can open the database or a mailbox | See who writes to whom, when, and about how much. Not the text, the group name or the nickname of the sender. |
-| The same, changing what they hold | Drop or hold back a message. A changed, moved or invented one does not open. |
+| The same, changing what they hold | Drop a message or hold it back; on Firebase a late one shows the time it was let through. A changed, moved or invented one does not open, and a repeated one is not shown again. (By mail, a repeated one is listed once, but a window opened later rings for it again, with its old date.) |
 | The same, handing out false keys | Read along from the first message, until the two people compare their safety number. After that, or after a first honest contact, a false key counts as a changed one and stops everything until it is confirmed. |
 | Someone who records messages now and has a quantum computer later | Nothing, while ML-KEM-768 holds. |
 | Someone who finds a break in ML-KEM | Nothing, while X25519 holds. |
@@ -96,10 +96,13 @@ sealed          ChaCha20-Poly1305(key, nonce, content, context)
   would have to exist when the message is delivered, not later.
 - An X25519 result that does not depend on the secret key is refused.
 - The context is the message ID, the sender's address and every recipient's
-  address, each with its length in front. The history refuses a second message
-  with the same sender and ID, so a repeated one is not shown twice.
-- The content is the sender's nickname and the group, each after one byte with its
-  length (0 for none), and then the text.
+  address, each with its length in front. On Firebase the ID is
+  `<sender's uid>/<push ID>`. The history takes only one message with the same
+  sender and ID, so a repeated one is not shown twice.
+- The content is the time by the sender's clock (8 bytes, big-endian, seconds since
+  1970), the sender's nickname and the group, each after one byte with its length
+  (0 for none), and then the text. The time is shown for mail, whose own date can
+  be changed on the way.
 
 As text, in the `body` of a message in the database:
 
@@ -122,6 +125,12 @@ friend with an older Hermes. Chat that arrives unencrypted is marked
 `(not encrypted)`.
 
 ## Tests
+
+`scripts/attack.mjs` attacks the real client with a hostile database and a hostile
+mailbox and prints what was tried and how Hermes answered (`src/attacks.rs`). The
+same attacks run with every `cargo test`. `scripts/break-checks.mjs` removes one
+security check at a time and fails unless a test notices.
+`scripts/check-rules.mjs` runs the security rules on Google's database emulator.
 
 `cargo test -- seal:: keys::` covers both modules. `the_format_is_the_documented_one`
 computes the key of a message again from the description above, so this page and

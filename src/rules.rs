@@ -166,7 +166,7 @@ fn the_longest_encrypted_message_is_accepted() {
     let to = vec!["bob@example.com".to_owned()];
     let context = Context { id: NEW_ID, from: "alice@example.com", to: &to };
     // Characters of one UTF-16 unit that take three bytes, and names that take the most.
-    let content = Content { name: Some("\u{1f600}".repeat(40)), group: Some("g".repeat(32)), body: "\u{d06}".repeat(4000) };
+    let content = Content { sent: 0, name: Some("\u{1f600}".repeat(40)), group: Some("g".repeat(32)), body: "\u{d06}".repeat(4000) };
     let sealed = seal::seal(&identity(1), identity(2).public(), &context, &content).unwrap();
     assert!(sealed.len() > 17_000 && sealed.len() <= firebase::MAX_SEALED_LEN, "{}", sealed.len());
     let mut stored = message("alice");

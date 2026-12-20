@@ -11,11 +11,12 @@
 //! [`crate::chat`] and acted on in `main`. This module holds the parts that
 //! need no network.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::config::{Settings, base_address, validate_address};
 use crate::contacts::nickname_for;
-use crate::message::{ChatMessage, HERMES_HEADER, HERMES_VERSION};
+use crate::message::{ChatMessage, HERMES_HEADER, HERMES_VERSION, Protection};
 
 /// How long one IDLE command runs before it is renewed.
 ///
@@ -102,6 +103,29 @@ pub fn new_uids(found: impl IntoIterator<Item = u32>, after_uid: u32) -> Vec<u32
     uids.sort_unstable();
     uids.dedup();
     uids
+}
+
+/// Recognises an encrypted mail that was delivered again. Anyone who can write
+/// to a mailbox can put an old one there once more, and it still opens.
+#[derive(Debug, Default)]
+pub struct Repeats(HashSet<(String, String)>);
+
+impl Repeats {
+    /// Whether `message` has not been asked about before. Always true for mail
+    /// that was not encrypted: its sender and ID prove nothing.
+    pub fn is_new(&mut self, message: &ChatMessage) -> bool {
+        match (&message.message_id, message.protection) {
+            (Some(id), Some(Protection::Sealed)) => self.0.insert((base_address(&message.from), id.clone())),
+            _ => true,
+        }
+    }
+}
+
+/// `messages` with each encrypted mail only once, in the same order.
+pub fn without_repeats(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut repeats = Repeats::default();
+    messages.retain(|message| repeats.is_new(message));
+    messages
 }
 
 /// Decides whether `hermes watch` shows a new message.

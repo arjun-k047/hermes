@@ -84,6 +84,12 @@ impl PublicKeys {
         URL_SAFE_NO_PAD.encode(&self.bytes)
     }
 
+    /// These keys with another X25519 key.
+    #[cfg(test)]
+    pub fn with_exchange(&self, exchange: [u8; X25519_LEN]) -> Self {
+        Self::from_bytes(&[&exchange, &self.bytes[X25519_LEN..]].concat()).unwrap()
+    }
+
     fn id(&self) -> KeyId {
         Sha256::digest(&self.bytes)[..KEY_ID_LEN].try_into().expect("a hash is longer")
     }
@@ -161,6 +167,8 @@ impl Identity {
 /// What is encrypted: the text, and what else should not be readable on the way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Content {
+    /// When it was written by the sender's clock, in seconds since 1970.
+    pub sent: i64,
     pub name: Option<String>,
     pub group: Option<String>,
     pub body: String,
@@ -168,7 +176,7 @@ pub struct Content {
 
 impl Content {
     fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let mut bytes = Zeroizing::new(Vec::new());
+        let mut bytes = Zeroizing::new(self.sent.to_be_bytes().to_vec());
         for field in [&self.name, &self.group] {
             let field = field.as_deref().unwrap_or_default();
             bytes.push(u8::try_from(field.len())?);
@@ -178,7 +186,14 @@ impl Content {
         Ok(bytes)
     }
 
-    fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
+    #[cfg(test)]
+    pub fn read(bytes: &[u8]) -> Option<Self> {
+        Self::from_bytes(bytes)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (sent, mut bytes) = bytes.split_first_chunk()?;
+        let sent = i64::from_be_bytes(*sent);
         let mut field = || {
             let (length, rest) = bytes.split_first()?;
             let (field, rest) = rest.split_at_checked(usize::from(*length))?;
@@ -186,7 +201,7 @@ impl Content {
             Some(std::str::from_utf8(field).ok()?.to_owned()).map(|field| (!field.is_empty()).then_some(field))
         };
         let (name, group) = (field()?, field()?);
-        Some(Self { name, group, body: std::str::from_utf8(bytes).ok()?.to_owned() })
+        Some(Self { sent, name, group, body: std::str::from_utf8(bytes).ok()?.to_owned() })
     }
 }
 
@@ -351,7 +366,7 @@ pub(crate) mod tests {
     }
 
     fn content(body: &str) -> Content {
-        Content { name: Some("Bruce".into()), group: Some("team".into()), body: body.into() }
+        Content { sent: 5, name: Some("Bruce".into()), group: Some("team".into()), body: body.into() }
     }
 
     #[test]
@@ -366,7 +381,7 @@ pub(crate) mod tests {
             assert_eq!(open(&bruce, bruce.public(), &context(&to()), &sealed), Err(OpenError::OtherRecipient));
             assert_eq!(open(&peter, clark.public(), &context(&to()), &sealed), Err(OpenError::OtherSender));
         }
-        let bare = Content { name: None, group: None, body: "hi".into() };
+        let bare = Content { sent: -1, name: None, group: None, body: "hi".into() };
         let sealed = seal(&bruce, peter.public(), &context(&to()), &bare).unwrap();
         assert_eq!(open(&peter, bruce.public(), &context(&to()), &sealed), Ok(bare));
     }
@@ -490,7 +505,7 @@ pub(crate) mod tests {
         let cipher = ChaCha20Poly1305::new(&Key::try_from(&keys[..32]).unwrap());
         let payload = Payload { msg: &bytes[1136..], aad: &aad };
         let plain = cipher.decrypt(&Nonce::try_from(&keys[32..]).unwrap(), payload).unwrap();
-        assert_eq!(plain, b"\x05Bruce\x04teamhello");
+        assert_eq!(plain, b"\0\0\0\0\0\0\0\x05\x05Bruce\x04teamhello");
     }
 
     #[test]
@@ -553,10 +568,11 @@ pub(crate) mod tests {
 
     #[test]
     fn names_too_long_for_the_format_are_an_error_and_damaged_content_is_none() {
-        let long = Content { name: Some("n".repeat(256)), group: None, body: String::new() };
+        let long = Content { sent: 0, name: Some("n".repeat(256)), group: None, body: String::new() };
         assert!(long.to_bytes().is_err());
         for bytes in [&b""[..], b"\x01", b"\x05abc", b"\x00", b"\x01\xff\x00hi", b"\x00\x00\xff"] {
             assert_eq!(Content::from_bytes(bytes), None, "{bytes:?}");
+            assert_eq!(Content::from_bytes(&[&[0; 8], bytes].concat()), None, "{bytes:?} after a time");
         }
     }
 }

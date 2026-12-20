@@ -497,9 +497,14 @@ impl Cloud {
         let own = self.ready().await?;
         let envelope = self.envelope(message, self.uid().await?);
         let id = new_push_id();
-        let context = SealContext { id: &id, from: &envelope.from_email, to: &envelope.to };
-        let content =
-            Content { name: envelope.from_name.clone(), group: envelope.group.clone(), body: envelope.body.clone() };
+        let bound = sealed_id(&envelope.from, &id);
+        let context = SealContext { id: &bound, from: &envelope.from_email, to: &envelope.to };
+        let content = Content {
+            sent: crate::unix_now(),
+            name: envelope.from_name.clone(),
+            group: envelope.group.clone(),
+            body: envelope.body.clone(),
+        };
         let mut sealed = Vec::new();
         for (address, uid) in recipients {
             let address = base_address(address);
@@ -615,10 +620,11 @@ impl Cloud {
             }
             sender = trusted()?;
         }
-        let context = SealContext { id, from: &envelope.from_email, to: &envelope.to };
+        let bound = sealed_id(&envelope.from, id);
+        let context = SealContext { id: &bound, from: &envelope.from_email, to: &envelope.to };
         let content = sender.and_then(|sender| seal::open(own, &sender, &context, &envelope.body).ok());
         Ok(match content {
-            Some(Content { name, group, body }) => {
+            Some(Content { name, group, body, .. }) => {
                 Envelope { from_name: name, group, body, protection: Some(Protection::Sealed), ..envelope }
             }
             None => Envelope { protection: Some(Protection::Locked), ..envelope },
@@ -803,6 +809,13 @@ impl Cloud {
         }
         bail!("Firebase closed the inbox stream")
     }
+}
+
+/// The ID a message is sealed with: the one it has in the database, together
+/// with its sender's user ID. The history tells messages apart by both, so
+/// with one of them changed an old message would count as a new one.
+pub fn sealed_id(uid: &str, id: &str) -> String {
+    format!("{uid}/{id}")
 }
 
 /// Takes the longest valid UTF-8 text from the front of `pending`, leaving
@@ -1326,8 +1339,9 @@ pub(crate) mod tests {
 
     fn sealed_by(sender: u8, id: &str, body: &str, recipient: u8) -> Value {
         let to = vec!["bruce@example.com".to_owned()];
-        let context = SealContext { id, from: "peter@example.com", to: &to };
-        let content = Content { name: Some("Peter".into()), group: None, body: body.into() };
+        let bound = sealed_id("u2", id);
+        let context = SealContext { id: &bound, from: "peter@example.com", to: &to };
+        let content = Content { sent: 5, name: Some("Peter".into()), group: None, body: body.into() };
         let body = seal::seal(&identity(sender), identity(recipient).public(), &context, &content).unwrap();
         json!({ "from": "u2", "fromEmail": "peter@example.com", "to": to, "body": body, "sentAt": 5, "kind": "chat" })
     }
@@ -1437,8 +1451,8 @@ pub(crate) mod tests {
                 let envelope: Envelope = serde_json::from_value(
                     { let mut copy = copy.clone(); copy["sentAt"] = json!(1); copy }).unwrap();
                 assert_eq!((envelope.kind.as_str(), envelope.to.len()), ("chat", 2));
-                let context =
-                    SealContext { id: path.rsplit('/').next().unwrap(), from: &envelope.from_email, to: &envelope.to };
+                let bound = sealed_id("u1", path.rsplit('/').next().unwrap());
+                let context = SealContext { id: &bound, from: &envelope.from_email, to: &envelope.to };
                 let content = seal::open(&identity(number), identity(1).public(), &context, &envelope.body).unwrap();
                 assert_eq!(content.body, "meet at the harbour");
                 assert_eq!((content.name.as_deref(), content.group.as_deref()), (Some("Bruce W"), Some("team")));

@@ -116,6 +116,7 @@ impl GmailTransport {
         mut session: ImapSession,
         criteria: &dyn Fn() -> String,
         last_seen: &mut Option<u32>,
+        repeats: &mut watch::Repeats,
         backoff: &mut Backoff,
         on_event: &mut dyn FnMut(WatchEvent<'_>),
     ) -> Result<Infallible> {
@@ -138,7 +139,10 @@ impl GmailTransport {
             let found = search_uids(&mut session, &watch::search_query(after, &criteria())).await?;
             let uids = watch::new_uids(found, after);
             for (_, message) in fetch_messages(&mut session, &uids).await? {
-                on_event(WatchEvent::Message(&self.keys.open_mail(message)?));
+                let message = self.keys.open_mail(message)?;
+                if repeats.is_new(&message) {
+                    on_event(WatchEvent::Message(&message));
+                }
             }
             if let Some(&newest) = uids.last() {
                 after = newest;
@@ -281,7 +285,8 @@ impl Transport for GmailTransport {
         let messages = fetch_messages(&mut session, wanted).await?;
         // Logging out is a courtesy; a failure here does not affect the result.
         let _ = session.logout().await;
-        messages.into_iter().map(|(_, message)| self.keys.open_mail(message)).collect()
+        let opened: Result<Vec<_>> = messages.into_iter().map(|(_, message)| self.keys.open_mail(message)).collect();
+        opened.map(watch::without_repeats)
     }
 
     async fn watch(&self, criteria: &dyn Fn() -> String, on_event: &mut dyn FnMut(WatchEvent<'_>)) -> Result<()> {
@@ -289,6 +294,7 @@ impl Transport for GmailTransport {
         tokio::pin!(ctrl_c);
         let mut backoff = Backoff::new();
         let mut last_seen: Option<u32> = None;
+        let mut repeats = watch::Repeats::default();
 
         loop {
             // Ctrl+C drops the session future, which closes the connection;
@@ -300,7 +306,7 @@ impl Transport for GmailTransport {
                     Err(OpenError::Network(error)) => error,
                     Ok(session) => tokio::select! {
                         _ = &mut ctrl_c => return Ok(()),
-                        ended = self.watch_session(session, criteria, &mut last_seen, &mut backoff, on_event) => match ended {
+                        ended = self.watch_session(session, criteria, &mut last_seen, &mut repeats, &mut backoff, on_event) => match ended {
                             Err(error) => error,
                         },
                     },

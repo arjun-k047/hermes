@@ -26,6 +26,11 @@ them it cannot store a key, and sends no chat through Firebase. Versions before
   and `hermes key reset` makes a new one.
 - `hermes send --plain`, and `/plain` in the chat window, send readable text on
   purpose.
+- Attack tests: a hostile database and a hostile mailbox try to read, change,
+  repeat, move and forge messages and to swap keys. `scripts/attack.mjs` runs them
+  and prints the answers, `scripts/break-checks.mjs` checks that every security
+  check has a test, and `scripts/check-rules.mjs` runs the rules on Google's
+  emulator.
 
 ### Changed
 

@@ -4,7 +4,7 @@ Hermes is a terminal messenger for plain-text chat, one-to-one or in a small gro
 
 **Status:** an early command-line prototype. It sends and lists chat messages, supports nicknames, friends, group messages and invitations, and has a live chat window in colour that shows new messages as they arrive and sends what you type, with `/r` to answer the last message; see [Roadmap](#roadmap) for what is not built yet.
 
-> **Note:** chat is end-to-end encrypted since 0.7, with X25519 and ML-KEM-768 together. Nobody outside the project has reviewed this yet, so do not rely on it where a mistake would hurt someone. See [Encryption](#encryption).
+> **Note:** chat is end-to-end encrypted since 0.7, with X25519 and ML-KEM-768 together. **This is experimental:** nobody outside the project has reviewed it, and the ML-KEM library has had no independent audit, so do not rely on it where a mistake would hurt someone. See [Encryption](#encryption).
 
 ## How it works
 
@@ -223,6 +223,14 @@ To build in the Firebase project, so users do not have to set it, set two variab
 
 ```sh
 HERMES_FIREBASE_API_KEY=<Web API key> HERMES_FIREBASE_DATABASE_URL=https://<project>-default-rtdb.<region>.firebasedatabase.app cargo build --release
+```
+
+To test it harder, with [Node.js](https://nodejs.org) installed:
+
+```sh
+node scripts/attack.mjs         # attack Hermes and print what was tried and how it answered
+node scripts/break-checks.mjs   # remove each security check in turn; a test must notice
+node scripts/check-rules.mjs <java> <emulator.jar>   # the database rules on Google's emulator
 ```
 
 `cargo test -- --ignored live_project`, with the same variables set, checks a build against the real project without creating anything.

@@ -30,6 +30,8 @@ use crate::secrets;
 pub const KEYS_FILE: &str = "keys.db";
 /// First line of an encrypted mail, for people who see it in a mail app.
 const MAIL_NOTE: &str = "This message is encrypted. Open it with Hermes 0.7 or later.";
+/// Times a message can have: from 1970 to the end of the year 9999, in seconds.
+const DATES: std::ops::Range<i64> = 1..253_402_300_800;
 /// How long to wait for another Hermes that is writing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -227,7 +229,12 @@ impl Keys {
             }
         }
         let context = Context { id: &message.message_id, from: &message.from, to: &message.to };
-        let content = Content { name: message.from_name.clone(), group: message.group.clone(), body: message.body.clone() };
+        let content = Content {
+            sent: message.date,
+            name: message.from_name.clone(),
+            group: message.group.clone(),
+            body: message.body.clone(),
+        };
         let mut body = MAIL_NOTE.to_owned();
         for reader in &readers {
             body.push('\n');
@@ -257,6 +264,8 @@ impl Keys {
         });
         mail.protection = Some(if content.is_some() { Protection::Sealed } else { Protection::Locked });
         if let Some(content) = content {
+            // The date of the mail itself can be changed on the way.
+            mail.date = DATES.contains(&content.sent).then(|| mail_parser::DateTime::from_timestamp(content.sent).to_rfc3339());
             mail.from_name = content.name;
             mail.group = content.group.and_then(|group| contacts::validate_nickname(&group).ok());
             mail.body = content.body;

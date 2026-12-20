@@ -20,6 +20,8 @@
 //! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
 //!   or an address's saved app password and default-account setting.
 
+#[cfg(test)]
+mod attacks;
 mod carrier;
 mod chat;
 mod cloud;
@@ -1493,7 +1495,8 @@ mod tests {
                 let update: serde_json::Value = serde_json::from_str(&write.body).unwrap();
                 let (path, message) = update.as_object().unwrap().iter().next().unwrap();
                 let to: Vec<String> = serde_json::from_value(message["to"].clone()).unwrap();
-                let context = seal::Context { id: path.rsplit('/').next().unwrap(), from: "alice@example.com", to: &to };
+                let bound = crate::cloud::sealed_id("u1", path.rsplit('/').next().unwrap());
+                let context = seal::Context { id: &bound, from: "alice@example.com", to: &to };
                 let body = message["body"].as_str().unwrap();
                 if !seal::is_sealed(body) {
                     return format!("readable: {body}");

@@ -143,11 +143,11 @@ between two 0.6 clients behaved as described here. Firebase counts `length` in
 UTF-16 units. After publishing other rules, such a chat shows that the server's
 time is accepted (`sentAt` must equal `now`).
 
-The rules of 0.7 were run on Google's Realtime Database emulator (4.11.2) with 36
-cases on keys, encrypted messages and what was allowed before, and answered as
-they should. That emulator does not know `\s` in a pattern, which Firebase itself
-accepts, so it was replaced there by a range of characters. They are **not
-published yet**. Before they are, check in the Playground, besides the list above:
+`scripts/check-rules.mjs` runs the rules on Google's Realtime Database emulator.
+Those of 0.7 answered all 43 cases there as they should, on keys, encrypted
+messages and attempts by a stranger. The emulator does not know `\s` in a pattern,
+which Firebase itself accepts, so the script puts a range of characters in its
+place. They are **not published yet**. Before they are, check in the Playground, besides the list above:
 
 1. Signed in with a verified address, `/keys/<uid>` can be read for any uid and
    written only for one's own, and 1621 characters are refused.
