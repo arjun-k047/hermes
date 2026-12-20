@@ -4,13 +4,14 @@ Hermes is a terminal messenger for plain-text chat, one-to-one or in a small gro
 
 **Status:** an early command-line prototype. It sends and lists chat messages, supports nicknames, friends, group messages and invitations, and has a live chat window in colour that shows new messages as they arrive and sends what you type, with `/r` to answer the last message; see [Roadmap](#roadmap) for what is not built yet.
 
-> **Note:** messages are not yet end-to-end encrypted, so Google can read them, whether they go through Firebase or Gmail. Hybrid post-quantum end-to-end encryption is planned for 0.7; see [Roadmap](#roadmap).
+> **Note:** chat is end-to-end encrypted since 0.7, with X25519 and ML-KEM-768 together. Nobody outside the project has reviewed this yet, so do not rely on it where a mistake would hurt someone. See [Encryption](#encryption).
 
 ## How it works
 
 - With Hermes on Firebase, messages are written over HTTPS into each recipient's inbox in a Firebase Realtime Database, which streams them to the recipient's chat window as they arrive (see [Hermes on Firebase](#hermes-on-firebase)). The rest of this list is about the Gmail route.
 - Messages are sent over SMTP and read over IMAP, both with implicit TLS (rustls with the Mozilla root store).
 - Every chat mail carries an `X-Hermes-Version: 1` header and the fixed subject `Hermes message`; threading uses the standard `Message-ID` and `In-Reply-To` headers.
+- The text of a chat mail is encrypted, and the sender's public key is in its `X-Hermes-Key` header (see [Encryption](#encryption)).
 - Chat mail is addressed to the recipient's `+hermes` plus address, so a mail filter can keep it out of the inbox and file it under a `Hermes` label.
 - Chat mail sets `Reply-To` to the sender's `+hermes` address, so a friend who answers with an ordinary reply in Gmail or another mail app replies to the address Hermes reads.
 - Hermes reads, read-only, the folder holding all mail (Gmail's "All Mail", found by its `\All` IMAP attribute), so it finds chat mail whether it was filed under the `Hermes` label or arrived in the inbox. Without such a folder it reads the `Hermes` label, then `INBOX`.
@@ -63,6 +64,9 @@ hermes s bob,carol dinner at 8?
 hermes group team bob,carol
 hermes s team stand-up in 5 minutes
 
+# Check that nobody reads along: compare the number it shows with your friend's
+hermes verify bob
+
 # Show the 20 most recent chat messages (-n to change the count)
 hermes i
 
@@ -90,7 +94,9 @@ hermes delete-account
 | Command | Alias | Arguments and options | What it does |
 |---|---|---|---|
 | `hermes setup` | | `[ADDRESS] [--name NICKNAME] [--firebase] [--default]` | With `--firebase`, signs up or signs in to Hermes on Firebase and verifies the address by email; without it, saves a Gmail app password. Either way remembers the address and its nickname (asked for if `--name` is not given). The first account set up becomes the default; `--default` makes a later one the default. |
-| `hermes send` | `s` | `RECIPIENTS MESSAGE...` | Sends one message; recipients are nicknames, group names or addresses, separated by commas. |
+| `hermes send` | `s` | `[--plain] RECIPIENTS MESSAGE...` | Sends one message, encrypted; recipients are nicknames, group names or addresses, separated by commas. `--plain`, before the recipients, sends readable text. |
+| `hermes verify` | | `FRIEND` | Shows the safety number for a friend and asks whether it is the same on their side. |
+| `hermes key` | | `export`, `import` or `reset` | Prints your secret key, takes one printed on another computer, or makes a new one. |
 | `hermes inbox` | `i` | `[-n COUNT]` | Lists the most recent chat messages (20 by default). |
 | `hermes watch` | `w` | `[--quiet / -q]` | Opens the chat window (see below). |
 | `hermes add` | | `NICKNAME ADDRESS [--no-hello]` | Saves a friend and sends them an invitation, or changes an existing friend's address. |
@@ -118,6 +124,8 @@ gang movie tonight?         send to a named group
 /r sounds good              answer whoever wrote the last message (a group message: the whole group)
 /add dave dave@example.com  save a friend and invite them, as `hermes add` does
 /group gang bob,carol       create or replace a group, as `hermes group` does
+/verify bob                 show the number to compare with bob; `/verify bob yes` confirms it
+/plain bob hello            send without encryption
 /friends                    list your friends and groups
 /accept dave@example.com    accept a chat request (a nickname may follow)
 /ignore x@example.com       hide chat requests from that address
@@ -134,6 +142,17 @@ Recipients follow the same rules as `hermes send`, and one more: the name the wi
 - If the connection to Firebase or Gmail drops, Hermes reconnects after 5 s, doubling up to 1 minute, and shows any messages that arrived in between. A rejected login or sign-in stops the command instead of retrying. With Gmail, IMAP IDLE is renewed every nine minutes, before Gmail drops an idle connection.
 - Typing happens on a prompt line (`> `) at the bottom. A message that arrives while you are typing is printed above it on its own line, and what you had typed is drawn again below, ready to finish. The up arrow brings back earlier lines. This works in cmd, PowerShell and Windows Terminal as well as Unix terminals.
 - Ctrl+D on an empty line also stops the window. When standard input is not a terminal, the window only watches. Watching never marks mail as read.
+
+### Encryption
+
+Hermes encrypts chat on your computer for each recipient, and only they can read it. There is nothing to set up: your key is made and shared the first time you open Hermes 0.7. How it works, and what it does not protect: [docs/encryption.md](docs/encryption.md).
+
+- **Both sides need 0.7.** A friend who has not opened it yet has no key. Hermes then sends nothing and says so, instead of sending readable text. `hermes send --plain peter hello` sends it anyway.
+- **By Gmail**, keys travel with Hermes mails, so each side needs one mail from the other first; an invitation and its acceptance are enough. A friend who reads mail in an ordinary app can be reached with `--plain` only.
+- **Compare numbers once.** `hermes verify peter` shows 60 digits. Peter runs `hermes verify bruce` and sees the same ones, unless somebody in between gave you a false key. Compare them on a call or in person, not over Hermes.
+- **When a key changes**, Hermes says so loudly, sends that friend nothing and keeps their new messages closed until you have compared numbers again. The usual reason is that they ran `hermes key reset`.
+- **A second computer** needs the same key: `hermes key export` on the first, `hermes key import` on the second. Until then it cannot read or send encrypted chat, and the messages wait. Whoever has the exported key can read your messages, so do not send it to anyone.
+- Messages marked `(not encrypted)` arrived as readable text, from an older Hermes, with `--plain` or from a mail app. Anyone with access to the database or the mailbox could have read or changed them.
 
 ### Nicknames, friends and groups
 
@@ -183,7 +202,8 @@ How it works, the data layout and the security rules: [docs/firebase.md](docs/fi
 - The app password is stored only in the operating system keyring (Windows Credential Manager or the Secret Service on Linux). It is never written to a file or printed.
 - An app password grants access to the whole mailbox. It can be revoked at any time from your Google Account.
 - The Hermes sign-in is a Firebase refresh token, kept in the same keyring under the service name `hermes-firebase`. The Hermes password itself is not stored. `hermes remove <address>` deletes the token.
-- Messages are not yet end-to-end encrypted. Gmail stores them as readable text, and so does the Firebase database, which Google runs and the project owner can read in the Firebase console. Treat Hermes chat like ordinary email until end-to-end encryption is added (see [Roadmap](#roadmap)).
+- Chat is end-to-end encrypted (see [Encryption](#encryption)). Google and the owner of the Firebase project can still see who writes to whom and when, and an invitation's nickname and address. If your key is stolen, recorded messages to you can be read with it.
+- Your encryption key is in the system keyring under the service name `hermes-keys`. `hermes remove` and `hermes delete-account` leave it there; `hermes key reset` replaces it.
 - All connections use TLS: IMAP and SMTP with implicit TLS, and HTTPS to Firebase; the HTTP client refuses plain HTTP. Firebase takes the sign-in token as part of the request address, so Hermes leaves addresses out of the errors it shows.
 - Firebase holds a message only until the recipient's Hermes collects it; then it is saved on their computer and deleted from the database. A chat request waits there until it is answered. The history file, `history.db` in the settings folder, holds your messages as readable text; other ordinary users of the computer cannot open it.
 - Planned work on these and other known gaps is ranked in the [Roadmap](#roadmap).
@@ -211,13 +231,12 @@ HERMES_FIREBASE_API_KEY=<Web API key> HERMES_FIREBASE_DATABASE_URL=https://<proj
 
 Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
-- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender.
+- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender; **0.7** hybrid post-quantum end-to-end encryption.
 
 Planned, in order. Security comes first, ranked by who could use the gap and what they would gain:
 
 | Version | What | Why at this place |
 |---|---|---|
-| 0.7 | Hybrid post-quantum end-to-end encryption, so the database never holds readable text (details below) | Covers the time before delivery, and the project owner |
 | 0.8 | Sign-in and sender checks: sign out everywhere, the API key restricted to the calls Hermes makes, a longer minimum password, and a warning on mail whose sender Gmail could not verify | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |
 | 0.9 | A setup wizard: `hermes` alone guides a first-time user; for Gmail it checks the login and writes a ready filter | |
 | 0.10 | A full-screen terminal chat view: chat list, open chat and prompt | |
@@ -225,12 +244,7 @@ Planned, in order. Security comes first, ranked by who could use the gap and wha
 | 1.0 | Hermes 1: everything above tested with friends on Windows and Linux | |
 | 2.0 | Hermes 2: an optional real-time relay on a phone, with Firebase and email as the fallback | |
 
-The plan for 0.7 (nothing of it is built yet):
-
-- **Keys:** each message key comes from two exchanges, X25519 and ML-KEM (crates `x25519-dalek` and `ml-kem`). Both shared secrets are combined into one key, so a message stays secret as long as either of the two holds, also against someone who records it now and has a quantum computer later.
-- **Messages:** encrypted with ChaCha20-Poly1305, which also detects changes.
-- **Checking a key:** Hermes shows a short fingerprint for each chat that both people compare over another channel, like Signal's safety numbers, and warns when a friend's key changes. Without that check, whoever runs the database could hand out a key of their own.
-- **Still to decide:** how a message proves who wrote it (the two exchanges alone do not), and whether old messages stay secret if a key is stolen later. What encryption will not hide: who writes to whom, and when.
+Not planned yet: keeping recorded messages secret when a key is stolen later (forward secrecy), which needs keys that change often; and a review of the encryption by someone outside the project.
 
 ## License
 

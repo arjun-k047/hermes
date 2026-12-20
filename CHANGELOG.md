@@ -6,6 +6,38 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+The database rules of this version must be published before it is used: without
+them it cannot store a key, and sends no chat through Firebase. Versions before
+0.7 keep working under the new rules.
+
+### Added
+
+- End-to-end encryption of chat, on Firebase and by Gmail: X25519 and ML-KEM-768
+  together, so a message stays secret while either of them holds, and
+  ChaCha20-Poly1305. The database and the mailbox no longer hold the text, the
+  group name or the nickname of the sender. Keys are made and shared by
+  themselves. The design and its limits are in `docs/encryption.md`; nobody
+  outside the project has reviewed it yet.
+- `hermes verify <friend>`, and `/verify` in the chat window, show a number that
+  both people compare to be sure nobody reads along.
+- A warning when the key of a friend changes. Nothing is sent to them, and
+  nothing sealed with the new key is opened, until it is confirmed.
+- `hermes key export` and `hermes key import` bring the key to a second computer,
+  and `hermes key reset` makes a new one.
+- `hermes send --plain`, and `/plain` in the chat window, send readable text on
+  purpose.
+
+### Changed
+
+- **Breaking:** chat with a friend needs 0.7 on both sides. A friend who has not
+  opened it yet has no key, and Hermes refuses to send rather than send readable
+  text. `--plain` still reaches them.
+- Chat that arrives unencrypted is marked `(not encrypted)`.
+- On a second computer, encrypted messages stay in the database until the key has
+  been imported there.
+- The security rules have a place for public keys (`/keys/<uid>`), and let
+  encrypted messages be up to 18,000 characters long. Readable ones stay at 4000.
+
 ## [0.6.0] - 2026-12-18
 
 The database rules of this version are live. Versions before 0.6 can still chat

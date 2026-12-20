@@ -26,13 +26,14 @@ lets a user sign in with an email address and a password chosen for Hermes.
 | History | SQLite file on each computer (`src/history.rs`) | What is not stored in the database cannot leak from it. |
 | Gmail | Kept as an optional fallback | Used for people who are not on Hermes's Firebase yet, and for invitations to people who do not use Hermes. A Firebase-only user needs no app password. |
 
-Messages are still readable by Google, as with Gmail, until end-to-end
-encryption (planned for 0.7) encrypts them on the sender's machine.
+Chat is encrypted on the sender's computer since 0.7; see
+[encryption.md](encryption.md).
 
 ## Data
 
 ```text
 /emailToUid/<email key>        = <uid>          written by that user only
+/keys/<uid>                    = <public key>   written by <uid> only
 /contacts/<uid>/<other uid>    = true           the people <uid> has accepted
 /inbox/<uid>/<push id>         = message        readable by <uid> only
 /inbox/<uid>/<sender's uid>    = invitation     readable by <uid> only
@@ -43,7 +44,9 @@ An email key is the address without a plus tag, in lower case, with `.`
 written as `,`. A message has `from` (the sender's uid), `fromEmail`,
 `fromName`, `to` (every recipient's address), `group`, `body`, `sentAt`
 (set by the server) and `kind` (`chat`, `invite` or `accept`). A message is
-written into every recipient's inbox in one multi-path update.
+written into every recipient's inbox in one multi-path update. The `body` of an
+encrypted message starts with `hermes1.`; `fromName` and `group` are then inside
+it and not written beside it.
 
 ## Security rules
 
@@ -54,6 +57,8 @@ written into every recipient's inbox in one multi-path update.
 - `/emailToUid/<key>` can be written only by the user whose verified email
   that key is, and only with their own uid. Any verified user can read a
   single key, which is how a sender finds a recipient.
+- `/keys/<uid>` is written only by `<uid>` and must be 1622 characters of
+  URL-safe base64. Any verified user can read a single key, but not list them.
 - Reading one's own inbox, sent folder or contacts needs a verified email too.
   Someone who opened an account for an address before its owner holds an
   unverified token for up to an hour after the owner takes the account over.
@@ -80,7 +85,7 @@ written into every recipient's inbox in one multi-path update.
 | `fromName` (optional) | 1 to 40 characters, no line breaks or tabs |
 | `to` | 1 to 50 addresses numbered from 0, each at most 254 characters |
 | `group` (optional) | 1 to 32 of `a-z 0-9 _ . -` |
-| `body` | 1 to 4000 characters |
+| `body` | 1 to 4000 characters, or up to 18,000 when it starts with `hermes1.` and goes on in URL-safe base64 |
 | `sentAt` | the server's time at the moment of writing |
 | `kind` | `chat`, `invite` or `accept` |
 
@@ -99,6 +104,8 @@ Known gaps:
   ones. The client removes them when it shows them.
 - Any verified user can ask whether an address uses Hermes, which is also how
   a sender finds a recipient.
+- The rules cannot tell whether a message that looks encrypted is. They still take
+  readable chat, so that versions before 0.7 and `--plain` work.
 
 ### Tests
 
@@ -135,6 +142,17 @@ invitation, a second one while it waited, its acceptance and a chat both ways
 between two 0.6 clients behaved as described here. Firebase counts `length` in
 UTF-16 units. After publishing other rules, such a chat shows that the server's
 time is accepted (`sentAt` must equal `now`).
+
+The rules of 0.7 were run on Google's Realtime Database emulator (4.11.2) with 36
+cases on keys, encrypted messages and what was allowed before, and answered as
+they should. That emulator does not know `\s` in a pattern, which Firebase itself
+accepts, so it was replaced there by a range of characters. They are **not
+published yet**. Before they are, check in the Playground, besides the list above:
+
+1. Signed in with a verified address, `/keys/<uid>` can be read for any uid and
+   written only for one's own, and 1621 characters are refused.
+2. A chat message between two accounts that accepted each other, with a `body` of
+   `hermes1.` and 5000 letters, succeeds; with 5000 letters alone it fails.
 
 ## Signing in
 
