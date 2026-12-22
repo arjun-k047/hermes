@@ -6,11 +6,12 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.8.0-alpha.1] - 2026-12-22
+## [0.8.0] - 2026-12-22
 
-A pre-release: the new sign-in commands have passed the automated tests but
-have not yet been tried against the live Firebase project. Nothing changes in
-the database rules.
+First published as 0.8.0-alpha.1, with the same code. `hermes sign-out
+--everywhere` has since been run against the live Firebase project. The sender
+warning has not been tried on real Gmail mail. Nothing changes in the database
+rules.
 
 ### Added
 
