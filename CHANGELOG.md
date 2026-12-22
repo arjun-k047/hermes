@@ -6,11 +6,12 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.9.0-alpha.1] - 2026-12-22
+## [0.9.0] - 2026-12-22
 
-A pre-release: the wizard has passed the automated tests but has not yet been
-run with a real Gmail account or by a new user. Nothing changes in the database
-rules.
+First published as 0.9.0-alpha.1, with the same code. The Firebase part of the
+wizard has since been run live with an existing account. A successful Gmail
+setup has not been tried live, nor has a first setup by a new user. Nothing
+changes in the database rules.
 
 ### Added
 
@@ -22,11 +23,12 @@ rules.
   keeps it out of the inbox. Once an account is set up, `hermes` says which one
   is the default.
 
-## [0.8.0-alpha.1] - 2026-12-22
+## [0.8.0] - 2026-12-22
 
-A pre-release: the new sign-in commands have passed the automated tests but
-have not yet been tried against the live Firebase project. Nothing changes in
-the database rules.
+First published as 0.8.0-alpha.1, with the same code. `hermes sign-out
+--everywhere` has since been run against the live Firebase project. The sender
+warning has not been tried on real Gmail mail. Nothing changes in the database
+rules.
 
 ### Added
 

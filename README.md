@@ -253,14 +253,14 @@ node scripts/check-rules.mjs <java> <emulator.jar>   # the database rules on Goo
 
 Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
-- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender; **0.7** hybrid post-quantum end-to-end encryption; **0.8.0-alpha.1** (pre-release) `hermes sign-out --everywhere`, 12-character Hermes passwords and a warning on mail whose sender Gmail did not confirm; **0.9.0-alpha.1** (pre-release) a setup wizard.
+- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender; **0.7** hybrid post-quantum end-to-end encryption; **0.8** `hermes sign-out --everywhere`, 12-character Hermes passwords and a warning on mail whose sender Gmail did not confirm; **0.9** a setup wizard.
 
 Planned, in order. Security comes first, ranked by who could use the gap and what they would gain:
 
 | Version | What | Why at this place |
 |---|---|---|
-| 0.8 | Sign-in and sender checks: in the 0.8.0-alpha.1 pre-release except the API key restriction, a setting in the Firebase project that is not made yet | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |
-| 0.9 | A setup wizard: in the 0.9.0-alpha.1 pre-release; still to do is a run by a new user with a real Gmail account | |
+| 0.8 | Sign-in and sender checks: released in 0.8.0 except the API key restriction, a setting in the Firebase project that is not made yet | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |
+| 0.9 | A setup wizard: released in 0.9.0; still to do is a run by a new user with a real Gmail account | |
 | 0.10 | A full-screen terminal chat view: chat list, open chat and prompt | |
 | 0.11 | Published Linux release builds next to the Windows ones, with one checksums file | |
 | 1.0 | Hermes 1: everything above tested with friends on Windows and Linux | |
