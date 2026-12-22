@@ -6,11 +6,11 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.8.0-alpha.1] - 2026-12-22
+## [0.9.0-alpha.1] - 2026-12-22
 
-A pre-release: the new sign-in commands have passed the automated tests but
-have not yet been tried against the live Firebase project. Nothing changes in
-the database rules.
+A pre-release: the wizard has passed the automated tests but has not yet been
+run with a real Gmail account or by a new user. Nothing changes in the database
+rules.
 
 ### Added
 
@@ -21,6 +21,14 @@ the database rules.
   `hermes-filter.xml`, a Gmail filter that gives chat mail the Hermes label and
   keeps it out of the inbox. Once an account is set up, `hermes` says which one
   is the default.
+
+## [0.8.0-alpha.1] - 2026-12-22
+
+A pre-release: the new sign-in commands have passed the automated tests but
+have not yet been tried against the live Firebase project. Nothing changes in
+the database rules.
+
+### Added
 
 - `hermes sign-out` removes the Hermes sign-in from this computer, and
   `hermes sign-out --everywhere` ends every sign-in of the account by choosing a
