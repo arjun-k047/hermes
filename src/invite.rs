@@ -246,6 +246,7 @@ mod tests {
             kind: Kind::Invite,
             key: None,
             protection: None,
+            sender_unverified: false,
         }
     }
 

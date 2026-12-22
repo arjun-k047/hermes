@@ -143,6 +143,78 @@ pub struct ChatMessage {
     /// `None` for messages from versions before 0.7, and where it does not
     /// matter, as for an invitation.
     pub protection: Option<Protection>,
+    /// `true` for a mail whose sender Gmail did not confirm (see
+    /// [`gmail_confirmed_sender`]). Always `false` for Firebase, which knows
+    /// its senders by their sign-in.
+    pub sender_unverified: bool,
+}
+
+/// Header in which a receiving mail server records its checks of the sender.
+pub const AUTH_RESULTS_HEADER: &str = "Authentication-Results";
+/// Name Gmail's servers give themselves in [`AUTH_RESULTS_HEADER`].
+const GMAIL_AUTHSERV: &str = "mx.google.com";
+
+/// Reports whether Gmail confirmed that a mail comes from the domain of
+/// `from`, judging by the `Authentication-Results` headers in `values`, in
+/// the order they appear in the mail.
+///
+/// Only the topmost header naming Gmail counts: servers add theirs above
+/// what is already there, so headers further down came with the mail and
+/// can be written by anyone. The sender is confirmed by a DMARC pass for
+/// the domain of `from`, or, where Gmail reports no DMARC pass, by a DKIM
+/// pass signed by that domain or one of its subdomains or parents. An SPF
+/// pass alone does not count: it checks the envelope sender, which is not
+/// the address shown.
+pub fn gmail_confirmed_sender<'a>(values: impl IntoIterator<Item = &'a str>, from: &str) -> bool {
+    let Some(domain) = from.rsplit_once('@').map(|(_, domain)| domain.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    let Some(results) = values.into_iter().map(without_comments).find(|value| {
+        value.split(';').next().is_some_and(|server| server.trim().eq_ignore_ascii_case(GMAIL_AUTHSERV))
+    }) else {
+        return false;
+    };
+    let checks: Vec<Vec<&str>> =
+        results.split(';').skip(1).map(|check| check.split_whitespace().collect()).collect();
+    let property = |check: &[&str], name: &str| {
+        check.iter().find_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim_start_matches('@').to_ascii_lowercase())
+        })
+    };
+    let passed = |check: &[&str], method: &str| {
+        check.first().is_some_and(|result| result.eq_ignore_ascii_case(&format!("{method}=pass")))
+    };
+    let dmarc = checks
+        .iter()
+        .any(|check| passed(check, "dmarc") && property(check, "header.from").is_none_or(|from| from == domain));
+    let aligned = |signer: &str| {
+        signer == domain || domain.ends_with(&format!(".{signer}")) || signer.ends_with(&format!(".{domain}"))
+    };
+    let dkim = checks.iter().any(|check| {
+        passed(check, "dkim")
+            && property(check, "header.d")
+                .or_else(|| property(check, "header.i").map(|i| i.rsplit('@').next().unwrap_or_default().to_owned()))
+                .is_some_and(|signer| aligned(&signer))
+    });
+    dmarc || dkim
+}
+
+/// Drops the `( … )` comments of a header value, nested ones included, and
+/// unfolds its lines.
+fn without_comments(value: &str) -> String {
+    let mut depth = 0usize;
+    let mut kept = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            '\r' | '\n' => kept.push(' '),
+            _ => kept.push(c),
+        }
+    }
+    kept
 }
 
 /// Returns the new text of a reply written in a mail app, without the quoted
@@ -284,10 +356,17 @@ pub fn parse(raw: &[u8]) -> Option<ChatMessage> {
         .get(KEY_HEADER)
         .and_then(|header| std::str::from_utf8(header.raw_value()).ok())
         .map(|value| value.split_whitespace().collect());
+    let results = mail
+        .headers()
+        .iter()
+        .filter(|header| header.name().as_str().eq_ignore_ascii_case(AUTH_RESULTS_HEADER))
+        .filter_map(|header| std::str::from_utf8(header.raw_value()).ok());
+    let sender_unverified = !gmail_confirmed_sender(results, &from);
 
     Some(ChatMessage {
         key,
         protection: None,
+        sender_unverified,
         from,
         from_name,
         to,
@@ -571,6 +650,76 @@ mod tests {
         let mut message = sample();
         message.body = "0123456789 ✓ ".repeat(80_000).trim_end().to_owned();
         assert_eq!(parse(&build(&message).unwrap()).unwrap().body, message.body);
+    }
+
+    /// A mail from Peter with the given `Authentication-Results` lines on
+    /// top, in the order a mailbox shows them.
+    fn checked_mail(results: &[&str]) -> ChatMessage {
+        let mut raw = String::new();
+        for result in results {
+            raw.push_str(&format!("Authentication-Results: {result}\r\n"));
+        }
+        raw.push_str("From: Peter <peter@example.com>\r\nTo: bruce@example.com\r\nSubject: Hi\r\n\r\nhello\r\n");
+        parse(raw.as_bytes()).expect("a readable mail")
+    }
+
+    const GMAIL_PASS: &str = "mx.google.com;\r\n       dkim=pass header.i=@example.com header.s=s1 header.b=abc;\r\n       \
+                              spf=pass (google.com: domain of peter@example.com designates 192.0.2.1 as permitted \
+                              sender) smtp.mailfrom=peter@example.com;\r\n       dmarc=pass (p=REJECT sp=REJECT \
+                              dis=NONE) header.from=example.com";
+
+    #[test]
+    fn a_mail_that_passed_gmails_check_is_not_marked() {
+        assert!(!checked_mail(&[GMAIL_PASS]).sender_unverified);
+        assert!(!checked_mail(&["MX.Google.com; dmarc=pass header.from=Example.COM"]).sender_unverified);
+    }
+
+    #[test]
+    fn a_mail_that_failed_or_missed_gmails_check_is_marked() {
+        assert!(checked_mail(&["mx.google.com; dkim=fail; spf=softfail; dmarc=fail header.from=example.com"]).sender_unverified);
+        assert!(checked_mail(&["mx.google.com; dkim=none; spf=none; dmarc=none"]).sender_unverified);
+        assert!(checked_mail(&[]).sender_unverified, "no result at all");
+        assert!(checked_mail(&["mx.google.com"]).sender_unverified, "a result without checks");
+    }
+
+    #[test]
+    fn a_result_written_by_the_sender_does_not_count() {
+        // Gmail puts its own result on top; one further down came with the mail.
+        let forged = "mx.google.com; dmarc=pass header.from=example.com";
+        assert!(checked_mail(&["mx.google.com; dmarc=fail header.from=example.com", forged]).sender_unverified);
+        // Results of other servers are not Gmail's word.
+        assert!(checked_mail(&["mail.example.com; dmarc=pass header.from=example.com"]).sender_unverified);
+        assert!(checked_mail(&["mx.google.com.example.net; dmarc=pass header.from=example.com"]).sender_unverified);
+    }
+
+    #[test]
+    fn a_pass_for_another_domain_does_not_count() {
+        assert!(checked_mail(&["mx.google.com; dmarc=pass header.from=example.net"]).sender_unverified);
+        assert!(checked_mail(&["mx.google.com; dkim=pass header.i=@example.net; dmarc=none"]).sender_unverified);
+        assert!(checked_mail(&["mx.google.com; spf=pass smtp.mailfrom=peter@example.com"]).sender_unverified, "SPF alone");
+    }
+
+    #[test]
+    fn an_aligned_dkim_pass_counts_without_dmarc() {
+        assert!(!checked_mail(&["mx.google.com; dkim=pass header.i=@example.com; dmarc=none"]).sender_unverified);
+        assert!(!checked_mail(&["mx.google.com; dkim=pass header.d=mail.example.com"]).sender_unverified);
+        assert!(checked_mail(&["mx.google.com; dkim=pass header.d=badexample.com"]).sender_unverified);
+    }
+
+    #[test]
+    fn comments_and_folding_do_not_change_the_result() {
+        let commented = "mx.google.com (with a; semicolon (nested)); dmarc=pass (p=NONE; sp=NONE) header.from=example.com";
+        assert!(!checked_mail(&[commented]).sender_unverified);
+        let hidden = "mx.google.com; dmarc=fail (dmarc=pass header.from=example.com) header.from=example.com";
+        assert!(checked_mail(&[hidden]).sender_unverified, "a pass inside a comment is not a pass");
+    }
+
+    #[test]
+    fn hermes_mail_is_checked_too() {
+        let raw = String::from_utf8(build(&sample()).unwrap()).unwrap();
+        assert!(parse(raw.as_bytes()).unwrap().sender_unverified, "mail as built has no result");
+        let checked = format!("Authentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\n{raw}");
+        assert!(!parse(checked.as_bytes()).unwrap().sender_unverified);
     }
 
     #[test]

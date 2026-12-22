@@ -20,6 +20,8 @@ const MAX_SHOWN_BODY: usize = 10_000;
 const LOCKED: &str = "(an encrypted message that could not be opened; `hermes verify <friend>` may tell why)";
 /// Follows the sender of a message that was not encrypted.
 const NOT_ENCRYPTED: &str = "(not encrypted)";
+/// Follows the sender of a mail whose sender Gmail did not confirm.
+const SENDER_UNVERIFIED: &str = "(sender not verified by Gmail)";
 /// Put before every line of a message after its first.
 const CONTINUATION: &str = "    ";
 
@@ -169,10 +171,12 @@ pub fn inbox_line_styled(message: &ChatMessage, settings: &Settings, own_account
     }
     let date = style.muted(&format!("[{raw_date}]"));
     let sender = style.friend(&sender_label(message, settings));
+    let unverified = message.sender_unverified.then(|| SENDER_UNVERIFIED.to_owned());
+    let warning: String = unverified.iter().map(|note| format!(" {}", style.muted(note))).collect();
     match message.kind {
         Kind::Chat => {}
-        Kind::Invite => return format!("{date} {sender} {}", style.muted("added you on Hermes.")),
-        Kind::Accept => return format!("{date} {sender} {}", style.muted("accepted your invitation.")),
+        Kind::Invite => return format!("{date} {sender}{warning} {}", style.muted("added you on Hermes.")),
+        Kind::Accept => return format!("{date} {sender}{warning} {}", style.muted("accepted your invitation.")),
     }
     let body = match message.protection {
         Some(Protection::Locked) => style.muted(LOCKED),
@@ -180,7 +184,7 @@ pub fn inbox_line_styled(message: &ChatMessage, settings: &Settings, own_account
     };
     let group = group_label(message, settings, own_account).map(|group| format!("({group})"));
     let mark = (message.protection == Some(Protection::Plain)).then(|| NOT_ENCRYPTED.to_owned());
-    let notes: String = [group, mark].into_iter().flatten().map(|note| format!(" {}", style.muted(&note))).collect();
+    let notes: String = [group, mark, unverified].into_iter().flatten().map(|note| format!(" {}", style.muted(&note))).collect();
     format!("{date} {sender}{notes}: {body}")
 }
 
@@ -285,6 +289,7 @@ mod tests {
             kind: Kind::Chat,
             key: None,
             protection: None,
+            sender_unverified: false,
         };
         let line = |message: &ChatMessage| inbox_line(message, &friends, "bruce@example.com");
         assert_eq!(line(&message), "[today] peter: hello", "from a version before 0.7");
@@ -302,6 +307,38 @@ mod tests {
         message.protection = Some(Protection::Plain);
         message.body = "hi".into();
         assert!(line(&message).ends_with(": hi (not encrypted)"), "{}", line(&message));
+    }
+
+    #[test]
+    fn mail_from_an_unconfirmed_sender_is_marked() {
+        let mut friends = Settings::default();
+        friends.friends.insert("peter".into(), "peter@example.com".into());
+        let mut message = ChatMessage {
+            from: "peter@example.com".into(),
+            from_name: None,
+            to: vec!["bruce@example.com".into()],
+            group: None,
+            body: "hello".into(),
+            message_id: None,
+            in_reply_to: None,
+            date: Some("today".into()),
+            hermes: true,
+            kind: Kind::Chat,
+            key: None,
+            protection: Some(Protection::Sealed),
+            sender_unverified: true,
+        };
+        let line = |message: &ChatMessage| inbox_line(message, &friends, "bruce@example.com");
+        assert_eq!(line(&message), "[today] peter (sender not verified by Gmail): hello");
+        message.protection = Some(Protection::Plain);
+        assert_eq!(line(&message), "[today] peter (not encrypted) (sender not verified by Gmail): hello");
+        message.kind = Kind::Invite;
+        assert_eq!(line(&message), "[today] peter (sender not verified by Gmail) added you on Hermes.");
+        message.kind = Kind::Accept;
+        assert_eq!(line(&message), "[today] peter (sender not verified by Gmail) accepted your invitation.");
+        message.kind = Kind::Chat;
+        message.sender_unverified = false;
+        assert_eq!(line(&message), "[today] peter (not encrypted): hello");
     }
 
     fn settings() -> Settings {
@@ -325,6 +362,7 @@ mod tests {
             kind: Kind::Chat,
             key: None,
             protection: None,
+            sender_unverified: false,
         }
     }
 

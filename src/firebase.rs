@@ -424,6 +424,7 @@ impl Envelope {
             kind: Kind::from_header(&self.kind),
             key: None,
             protection: self.protection,
+            sender_unverified: false,
         }
     }
 }

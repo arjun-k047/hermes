@@ -369,6 +369,7 @@ mod tests {
             kind: Kind::Chat,
             key: None,
             protection: None,
+            sender_unverified: false,
         }
     }
 

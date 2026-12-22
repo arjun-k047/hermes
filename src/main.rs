@@ -1265,6 +1265,7 @@ mod tests {
             kind: message::Kind::Chat,
             key: None,
             protection: None,
+            sender_unverified: false,
         }
     }
 
@@ -1402,7 +1403,9 @@ mod tests {
 
             let raw = message::build(&outgoing).unwrap();
             assert!(String::from_utf8_lossy(&raw).contains("X-Hermes-Group: gang\r\n"), "{line:?}: group header");
-            let received = message::parse(&raw).unwrap();
+            // As delivered: Gmail adds its check of the sender on top.
+            let delivered = [&b"Authentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\n"[..], &raw].concat();
+            let received = message::parse(&delivered).unwrap();
             assert_eq!(received.to, outgoing.to, "{line:?}: everyone in To");
             assert_eq!(
                 view::inbox_line(&received, &settings, "erin@example.com"),
