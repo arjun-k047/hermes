@@ -29,6 +29,14 @@ const checks = [
   ['stopping at a changed key in mail', 'src/keys.rs', 'Some(Known { offered: Some(_), .. }) => return Err(changed(&address)),', ''],
   ['the date inside an encrypted mail', 'src/keys.rs', 'mail.date = DATES', 'let _ = DATES'],
   ['listing a repeated mail once', 'src/watch.rs', 'messages.retain(|message| repeats.is_new(message));', 'messages.retain(|message| repeats.is_new(message) || true);'],
+  ['sender check: ignoring comments in Gmail results', 'src/message.rs', '.map(without_comments).find(', '.map(str::to_owned).find('],
+  ['sender check: DMARC for the domain shown', 'src/message.rs', '.is_none_or(|from| from == domain)', '.is_none_or(|_| true)'],
+  ['sender check: DKIM signed by the domain shown', 'src/message.rs', '.is_some_and(|signer| aligned(&signer))', '.is_some_and(|_| true)'],
+  ['sender check: marking mail', 'src/message.rs', 'let sender_unverified = !gmail_confirmed_sender(results, &from);', 'let sender_unverified = { drop(results); false };'],
+  ['sender check: the warning on screen', 'src/view.rs', 'let unverified = message.sender_unverified.then(', 'let unverified = false.then('],
+  ['password: twelve characters', 'src/firebase.rs', 'new.chars().count() < MIN_PASSWORD_CHARS', 'false'],
+  ['password: a new one differs', 'src/firebase.rs', 'if current == Some(new) {', 'if false {'],
+  ['password: checked before Firebase is asked', 'src/cloud.rs', 'firebase::check_new_password(new, Some(current))?;', ''],
 ];
 
 const root = fileURLToPath(new URL('..', import.meta.url));

@@ -78,6 +78,11 @@ hermes w
 hermes rm bob
 hermes rm you@example.com
 
+# Sign out on this computer, or end every sign-in of the account, also copies
+# made elsewhere, by choosing a new Hermes password
+hermes sign-out
+hermes sign-out --everywhere
+
 # Use another account for one command, or for every command in this window
 hermes -a other@example.com inbox
 set HERMES_ACCOUNT=other@example.com          (cmd)
@@ -107,6 +112,7 @@ hermes delete-account
 | `hermes friends` | | | Lists you, your friends and your groups. |
 | `hermes group` | | `NAME NICK1,NICK2` | Creates or replaces a named group of saved friends. |
 | `hermes remove` | `rm` | `NAME_OR_ADDRESS` | Removes a friend or group by name, or an address's saved app password and Hermes sign-in. Removing a friend also stops Firebase from letting their messages into the inbox of the account in use. |
+| `hermes sign-out` | | `[--everywhere]` | Removes the Hermes sign-in of the account in use from this computer. With `--everywhere`, asks for the current and a new Hermes password instead: changing the password ends every sign-in of the account, on every computer, and this one stays signed in with the new password. |
 | `hermes delete-account` | | `[--yes]` | Deletes the Hermes account in use on Firebase: its messages there, the friends it accepted, the account itself and its sign-in on this computer. The history on this computer stays. Asks you to type the address first (unless `--yes`), and may ask for the Hermes password once. Messages it sent stay with their recipients. |
 
 Every command also accepts `--account ADDRESS` (or `-a`) to use another account; `hermes --version` and `hermes --help` show the version and the built-in help.
@@ -135,7 +141,7 @@ gang movie tonight?         send to a named group
 
 Recipients follow the same rules as `hermes send`, and one more: the name the window shows on a friend's messages works too, in any case, even when you saved them under another nickname (a friend saved as `bob` who signs as `Bobby` can be answered with `Bobby hi`). If that name could mean two people, the window says so instead of guessing; names with spaces cannot be typed as one word, so use the saved nickname for those. Friends added with `/add` and groups created with `/group` are saved to the settings file and count immediately, without restarting the window: a new friend's messages are shown and they can be messaged, and a new group can be used as a recipient. A message to a group (`gang …`, `/to gang` or `@gang …`) reaches every member as one message that names the group (on Firebase, a copy in each member's inbox; by Gmail, one mail with every member in `To` and the group name in the `X-Hermes-Group` header); incoming group messages show the group name. Each sent message is printed as `[date] <your nickname> → <recipients>: <text>`, so the conversation reads in order. An unknown nickname or a failed send prints an error and the window keeps running.
 
-- Only messages whose From address is a saved friend are shown (group members are always saved friends), including ordinary replies written in a mail app, so the rest of your mailbox never appears. An invitation from anyone else is shown once as a chat request, with the bell, to answer with `/accept` or `/ignore`; their other mail is skipped silently. The `--all` option of earlier versions no longer has an effect. Your own mail is not shown again; the window prints what you send as you send it. The From address is not authenticated, so this keeps unwanted mail out of view rather than proving who sent a message.
+- Only messages whose From address is a saved friend are shown (group members are always saved friends), including ordinary replies written in a mail app, so the rest of your mailbox never appears. An invitation from anyone else is shown once as a chat request, with the bell, to answer with `/accept` or `/ignore`; their other mail is skipped silently. The `--all` option of earlier versions no longer has an effect. Your own mail is not shown again; the window prints what you send as you send it. The From address alone proves nothing, so this keeps unwanted mail out of view rather than proving who sent a message; a mail whose sender Gmail did not confirm is marked `(sender not verified by Gmail)` (see [Security notes](#security-notes)).
 - `/r` uses your saved group only if the writer is in it; otherwise it answers the writer and the other recipients of the message.
 - `--quiet` turns off the bell.
 - The window opens with a green **HERMES** heading. Your own name is shown in soft green, friends' names in soft pink, and dates, groups and hints in muted grey; message text keeps your terminal's colour. `hermes inbox` uses the same colours. Colour is used only when output goes to a terminal, and is turned off by setting the `NO_COLOR` environment variable to any value (see https://no-color.org).
@@ -169,7 +175,7 @@ Hermes shows chat only from people you have accepted. To start chatting:
 2. Your friend runs that line: you are saved as their friend and Hermes sends you an invitation (through Firebase when you use it, otherwise by email).
 3. You see a chat request from them in `hermes requests`, at the end of `hermes inbox`, or in the chat window. `hermes accept <address>` (or `/accept`) saves them as your friend and sends them an acceptance, so the chat is open on both sides. `hermes ignore <address>` (or `/ignore`) hides their requests for good.
 
-Adding someone with `hermes add` works the same way from your side: they get your invitation as a chat request. A request line shows only the sender's name and address, never text from the mail. An invitation sent by email is readable in an ordinary mail app too, and says how to accept, so a friend who has not installed Hermes yet still understands it. Invitations are marked as such (a `kind` on Firebase, the `X-Hermes-Kind` header in mail). On Firebase the sender's address is checked against their verified sign-in; in mail the From address is not authenticated, so a request shows who the mail claims to be from.
+Adding someone with `hermes add` works the same way from your side: they get your invitation as a chat request. A request line shows only the sender's name and address, never text from the mail. An invitation sent by email is readable in an ordinary mail app too, and says how to accept, so a friend who has not installed Hermes yet still understands it. Invitations are marked as such (a `kind` on Firebase, the `X-Hermes-Kind` header in mail). On Firebase the sender's address is checked against their verified sign-in; in mail a request shows who the mail claims to be from, marked `(sender not verified by Gmail)` when Gmail did not confirm it.
 
 Names and message text from other people are shown with control and invisible characters removed, so they cannot send escape sequences to your terminal or disguise a name. Names stay on one line, and later lines of a message are indented, so a message cannot imitate one from somebody else. Text longer than 10,000 characters (possible only by mail) is cut, and says so. Mail naming more than one sender is skipped. A request from an address with characters a shell could act on is shown without a command to copy; answer it in the chat window.
 
@@ -180,7 +186,7 @@ Names and message text from other people are shown with control and invisible ch
 hermes setup --firebase you@example.com --name "Alice"
 ```
 
-Setup asks for a Hermes password (it is not your Gmail password), creates the account if there is none, and sends a verification email; open the link in it and press Enter. Hermes keeps only a sign-in token in the system keyring, never the password. If the address already has an account with another password, setup offers to send a password-reset email.
+Setup asks for a Hermes password (it is not your Gmail password; a new one needs at least 12 characters), creates the account if there is none, and sends a verification email; open the link in it and press Enter. Hermes keeps only a sign-in token in the system keyring, never the password. If the address already has an account with another password, setup offers to send a password-reset email.
 
 After that, every command works as before:
 
@@ -201,7 +207,9 @@ How it works, the data layout and the security rules: [docs/firebase.md](docs/fi
 
 - The app password is stored only in the operating system keyring (Windows Credential Manager or the Secret Service on Linux). It is never written to a file or printed.
 - An app password grants access to the whole mailbox. It can be revoked at any time from your Google Account.
-- The Hermes sign-in is a Firebase refresh token, kept in the same keyring under the service name `hermes-firebase`. The Hermes password itself is not stored. `hermes remove <address>` deletes the token.
+- The Hermes sign-in is a Firebase refresh token, kept in the same keyring under the service name `hermes-firebase`. The Hermes password itself is not stored. `hermes sign-out` and `hermes remove <address>` delete the token here, but Firebase cannot cancel a single token, so a copy taken from this computer would keep working. `hermes sign-out --everywhere` ends every token of the account by changing the Hermes password; a sign-in that was open elsewhere can still read for up to an hour, until its current ID token expires.
+- New Hermes passwords need at least 12 characters. Hermes checks this itself; Firebase's own minimum is 6 unless the project's password policy asks for more.
+- A mail is marked `(sender not verified by Gmail)` unless Gmail's own `Authentication-Results` header (the topmost one from `mx.google.com`; lower ones came with the mail and can be written by anyone) reports a DMARC pass, or a DKIM signature, for the domain of the From address. An SPF pass alone does not count, because it checks a different address than the one shown. Mail from Firebase is never marked: Firebase knows its senders by their sign-in.
 - Chat is end-to-end encrypted (see [Encryption](#encryption)). Google and the owner of the Firebase project can still see who writes to whom and when, and an invitation's nickname and address. If your key is stolen, recorded messages to you can be read with it.
 - Your encryption key is in the system keyring under the service name `hermes-keys`. `hermes remove` and `hermes delete-account` leave it there; `hermes key reset` replaces it.
 - All connections use TLS: IMAP and SMTP with implicit TLS, and HTTPS to Firebase; the HTTP client refuses plain HTTP. Firebase takes the sign-in token as part of the request address, so Hermes leaves addresses out of the errors it shows.

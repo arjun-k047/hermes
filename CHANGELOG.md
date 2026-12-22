@@ -6,6 +6,22 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `hermes sign-out` removes the Hermes sign-in from this computer, and
+  `hermes sign-out --everywhere` ends every sign-in of the account by choosing a
+  new Hermes password. Firebase cannot cancel one copied sign-in token on
+  request; a new password ends all of them. A sign-in that was open elsewhere
+  can still read for up to an hour.
+- Chat and chat requests that arrive by Gmail are marked
+  `(sender not verified by Gmail)` unless Gmail's own check of the mail reports
+  a DMARC pass, or a DKIM signature, for the domain of the From address.
+
+### Changed
+
+- A new Hermes password needs at least 12 characters (Firebase takes 6). Setup
+  says so when an existing password is shorter.
+
 ## [0.7.0] - 2026-12-21
 
 The database rules of this version are live. Versions before 0.7 keep working
