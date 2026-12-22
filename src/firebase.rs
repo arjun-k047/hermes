@@ -78,6 +78,25 @@ pub enum AuthCall {
     Lookup,
     /// Delete the signed-in account.
     Delete,
+    /// Change the signed-in account, here its password.
+    Update,
+}
+
+/// Fewest characters Hermes takes for a new Hermes password. Firebase itself
+/// takes 6 unless the project's password policy asks for more.
+pub const MIN_PASSWORD_CHARS: usize = 12;
+
+/// Checks a new Hermes password before it is sent: at least
+/// [`MIN_PASSWORD_CHARS`] characters, not only spaces, and not the
+/// `current` one. Errors never repeat the password.
+pub fn check_new_password(new: &str, current: Option<&str>) -> Result<()> {
+    if new.trim().is_empty() || new.chars().count() < MIN_PASSWORD_CHARS {
+        bail!("a Hermes password needs at least {MIN_PASSWORD_CHARS} characters; a few words in a row are fine");
+    }
+    if current == Some(new) {
+        bail!("the new Hermes password must differ from the current one");
+    }
+    Ok(())
 }
 
 impl FirebaseConfig {
@@ -113,6 +132,7 @@ impl FirebaseConfig {
             AuthCall::SendCode => "sendOobCode",
             AuthCall::Lookup => "lookup",
             AuthCall::Delete => "delete",
+            AuthCall::Update => "update",
         };
         format!("{AUTH_BASE}:{method}?key={}", self.api_key)
     }
@@ -202,6 +222,12 @@ pub fn verification_body(id_token: &str) -> Value {
 /// Body of a request for a password-reset email.
 pub fn password_reset_body(email: &str) -> Value {
     json!({ "requestType": "PASSWORD_RESET", "email": email })
+}
+
+/// Body of a request that gives the signed-in user a new password. Firebase
+/// then ends every other sign-in of the account and answers with new tokens.
+pub fn password_change_body(id_token: &str, password: &str) -> Value {
+    json!({ "idToken": id_token, "password": password, "returnSecureToken": true })
 }
 
 /// Body of an account lookup for the signed-in user.
@@ -325,7 +351,7 @@ impl std::fmt::Display for AuthError {
         let text = match self {
             AuthError::EmailExists => "this address already has a Hermes account",
             AuthError::BadCredentials => "wrong address or Hermes password",
-            AuthError::WeakPassword => "the password is too weak; use at least 6 characters",
+            AuthError::WeakPassword => "the password is too weak; use at least 12 characters",
             AuthError::SignInOff => "email and password sign-in is turned off for the Hermes Firebase project",
             AuthError::TooManyAttempts => "too many attempts; wait a while and try again",
             AuthError::SignInAgain => "the saved sign-in is no longer valid; run `hermes setup --firebase` again",
@@ -809,6 +835,29 @@ mod tests {
         assert!(parse_email_verified(r#"{"users":[{"localId":"u1","emailVerified":true}]}"#).unwrap());
         assert!(!parse_email_verified(r#"{"users":[{"localId":"u1","emailVerified":false}]}"#).unwrap());
         assert!(!parse_email_verified(r#"{"users":[{"localId":"u1"}]}"#).unwrap());
+    }
+
+    #[test]
+    fn new_passwords_need_twelve_characters_and_a_change() {
+        assert!(check_new_password("correct horse", None).is_ok());
+        assert!(check_new_password("twelve chars", None).is_ok(), "exactly 12");
+        let short = format!("{:#}", check_new_password("eleven char", None).unwrap_err());
+        assert!(short.contains("at least 12 characters"), "{short}");
+        assert!(check_new_password("ŵŵŵŵŵŵŵŵŵŵŵŵ", None).is_ok(), "characters, not bytes");
+        assert!(check_new_password("            ", None).is_err(), "spaces only");
+        let same = format!("{:#}", check_new_password("correct horse", Some("correct horse")).unwrap_err());
+        assert!(same.contains("differ"), "{same}");
+        assert!(!same.contains("correct horse"), "the password is not repeated: {same}");
+    }
+
+    #[test]
+    fn password_change_request() {
+        assert!(config().auth_url(AuthCall::Update).contains("accounts:update?key="));
+        assert_eq!(
+            password_change_body("ID", "new password here"),
+            json!({ "idToken": "ID", "password": "new password here", "returnSecureToken": true })
+        );
+        assert!(AuthError::WeakPassword.to_string().contains("12"));
     }
 
     #[test]

@@ -134,6 +134,15 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Sign out of Hermes on this computer. With --everywhere, end every
+    /// sign-in of the account, also copies made elsewhere, by choosing a new
+    /// Hermes password; this computer stays signed in.
+    #[command(name = "sign-out")]
+    SignOut {
+        /// End the sign-ins on every computer and set a new Hermes password.
+        #[arg(long)]
+        everywhere: bool,
+    },
     /// Remove a friend or group by name, or an address's saved app password
     /// and its default-account setting.
     #[command(visible_alias = "rm")]
@@ -316,6 +325,14 @@ mod tests {
         assert_eq!(cli.command, Command::DeleteAccount { yes: false });
         assert_eq!(cli.resolve_account(None).unwrap(), "alice@example.com");
         assert_eq!(parse(&["hermes", "delete-account", "--yes"]).command, Command::DeleteAccount { yes: true });
+    }
+
+    #[test]
+    fn parses_sign_out() {
+        assert_eq!(parse(&["hermes", "sign-out"]).command, Command::SignOut { everywhere: false });
+        let cli = parse(&["hermes", "sign-out", "--everywhere", "-a", "bruce@example.com"]);
+        assert_eq!(cli.command, Command::SignOut { everywhere: true });
+        assert_eq!(cli.resolve_account(None).unwrap(), "bruce@example.com");
     }
 
     #[test]

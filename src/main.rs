@@ -18,7 +18,9 @@
 //! - `hermes verify <friend>` and `hermes key` check and manage encryption
 //!   keys (see [`keys`]),
 //! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
-//!   or an address's saved app password and default-account setting.
+//!   or an address's saved app password and default-account setting,
+//! - `hermes sign-out [--everywhere]` signs out on this computer, or ends
+//!   every sign-in of the account by setting a new Hermes password.
 
 #[cfg(test)]
 mod attacks;
@@ -120,6 +122,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Requests { limit } => runtime()?.block_on(requests(&account, &settings, *limit)),
         Command::DeleteAccount { yes } => delete_account(&account, *yes, &mut settings, path),
+        Command::SignOut { everywhere } => sign_out(&account, *everywhere, &settings),
         Command::Accept { address, name } => {
             runtime()?.block_on(accept(&account, address, name.as_deref(), &mut settings, path))
         }
@@ -515,18 +518,7 @@ fn setup_firebase(
     settings: &mut Settings,
     path: Option<&Path>,
 ) -> Result<()> {
-    let section = settings.firebase.clone().unwrap_or_default();
-    let Some(project) = firebase::resolve_config(
-        section.api_key.as_deref(),
-        section.database_url.as_deref(),
-        (firebase::BUILT_IN_API_KEY, firebase::BUILT_IN_DATABASE_URL),
-    ) else {
-        bail!(
-            "this copy of Hermes does not know the Hermes Firebase project; add api_key and database_url \
-             under [firebase] in the settings file"
-        );
-    };
-    let project = project?;
+    let project = firebase_project(settings)?;
     let email = config::base_address(account);
     println!("Account: {email}");
     let name = match name {
@@ -541,6 +533,13 @@ fn setup_firebase(
     let mut tokens = match rt.block_on(auth.sign_in(&email, &password)) {
         Ok(tokens) => {
             println!("Signed in to your Hermes account.");
+            if firebase::check_new_password(&password, None).is_err() {
+                println!(
+                    "Your Hermes password is shorter than {} characters. `hermes sign-out --everywhere` sets a \
+                     longer one.",
+                    firebase::MIN_PASSWORD_CHARS
+                );
+            }
             tokens
         }
         // A wrong password and a missing account look the same; creating
@@ -551,6 +550,7 @@ fn setup_firebase(
             if again != password {
                 bail!("the two passwords differ; no account was created");
             }
+            firebase::check_new_password(&password, None).context("no account was created")?;
             match rt.block_on(auth.sign_up(&email, &password)) {
                 Ok(tokens) => {
                     println!("Created your Hermes account.");
@@ -602,6 +602,66 @@ fn setup_firebase(
 
     remember_account(settings, account, name, make_default, path)?;
     println!("Signed in to Hermes. {found} of your saved friends already use it; messages to them go through Hermes.");
+    Ok(())
+}
+
+/// The Firebase project from the settings, or the one built into this copy.
+fn firebase_project(settings: &Settings) -> Result<firebase::FirebaseConfig> {
+    let section = settings.firebase.clone().unwrap_or_default();
+    let Some(project) = firebase::resolve_config(
+        section.api_key.as_deref(),
+        section.database_url.as_deref(),
+        (firebase::BUILT_IN_API_KEY, firebase::BUILT_IN_DATABASE_URL),
+    ) else {
+        bail!(
+            "this copy of Hermes does not know the Hermes Firebase project; add api_key and database_url \
+             under [firebase] in the settings file"
+        );
+    };
+    project
+}
+
+/// Signs `account` out of Hermes on this computer, or with `everywhere`
+/// ends every sign-in of it by setting a new Hermes password.
+///
+/// Removing the sign-in here does not cancel it at Firebase, so a copy of it
+/// made elsewhere keeps working; only a new password ends those. With
+/// `everywhere` this computer is signed in again with the new password.
+fn sign_out(account: &str, everywhere: bool, settings: &Settings) -> Result<()> {
+    let entry = secrets::firebase_entry_for(account)?;
+    if !everywhere {
+        if secrets::remove(&entry)? {
+            println!("Signed out of Hermes on this computer for {account}.");
+        } else {
+            println!("{account} was not signed in to Hermes on this computer.");
+        }
+        println!(
+            "A copy of the sign-in made on another computer keeps working; `hermes sign-out --everywhere` ends \
+             those too."
+        );
+        return Ok(());
+    }
+    let auth = cloud::Auth::new(firebase_project(settings)?)?;
+    let email = config::base_address(account);
+    println!("This ends every sign-in of {email}, on every computer, by choosing a new Hermes password.");
+    let current = rpassword::prompt_password("Current Hermes password: ").context("could not read the password")?;
+    let new = rpassword::prompt_password(format!(
+        "New Hermes password (at least {} characters): ",
+        firebase::MIN_PASSWORD_CHARS
+    ))
+    .context("could not read the password")?;
+    firebase::check_new_password(&new, Some(&current)).context("the password was not changed")?;
+    let again = rpassword::prompt_password("Type the new password again: ").context("could not read the password")?;
+    if again != new {
+        bail!("the two new passwords differ; the password was not changed");
+    }
+    let tokens = runtime()?.block_on(auth.sign_out_everywhere(&email, &current, &new))?;
+    secrets::store_token(&entry, &tokens.refresh_token)?;
+    println!("Done. Every other sign-in of {email} has ended; this computer is signed in with the new password.");
+    println!(
+        "On your other computers, run `hermes setup {email} --firebase` with the new password. A sign-in that was \
+         open elsewhere can still read for up to an hour."
+    );
     Ok(())
 }
 

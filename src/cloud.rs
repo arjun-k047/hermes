@@ -153,6 +153,20 @@ impl Auth {
         self.call(AuthCall::Delete, firebase::lookup_body(id_token)).await.map(drop)
     }
 
+    /// Ends every sign-in of the account by giving it a new password.
+    ///
+    /// Firebase cannot revoke one copied refresh token on request; changing
+    /// the password ends all of them. The sign-in with `current` is made
+    /// here, just before the change, because Firebase asks for a recent one.
+    /// Returns the tokens of the new sign-in. ID tokens already handed out
+    /// stay valid until they expire, at most an hour.
+    pub async fn sign_out_everywhere(&self, email: &str, current: &str, new: &str) -> Result<Tokens> {
+        firebase::check_new_password(new, Some(current))?;
+        let tokens = self.sign_in(email, current).await?;
+        let reply = self.call(AuthCall::Update, firebase::password_change_body(&tokens.id_token, new)).await?;
+        firebase::parse_sign_in(&reply)
+    }
+
     /// Exchanges a refresh token for a new ID token.
     pub async fn refresh(&self, refresh_token: &str) -> Result<Tokens> {
         let response = self
@@ -1750,6 +1764,70 @@ pub(crate) mod tests {
             }
             let server = FakeFirebase::start(|_| Reply::ok("{}")).await;
             assert!(auth(&server).sign_up("alice@example.com", "pw").await.is_err(), "success without tokens");
+        });
+    }
+
+    /// A Firebase Authentication that signs Bruce in with `current` and takes
+    /// any new password.
+    async fn password_server(current: &'static str) -> FakeFirebase {
+        FakeFirebase::start(move |request| {
+            let body: Value = serde_json::from_str(&request.body).unwrap_or_default();
+            let reply = |id: &str, refresh: &str| {
+                Reply::ok(json!({ "localId": "u1", "idToken": id, "refreshToken": refresh, "expiresIn": "3600" }))
+            };
+            match request.path() {
+                "/v1/accounts:signInWithPassword" if body["password"] == current => reply("OLD-ID", "OLD-RT"),
+                "/v1/accounts:signInWithPassword" => {
+                    Reply::Full(400, json!({ "error": { "message": "INVALID_LOGIN_CREDENTIALS" } }).to_string())
+                }
+                "/v1/accounts:update" if body["idToken"] == "OLD-ID" => reply("NEW-ID", "NEW-RT"),
+                _ => Reply::Full(400, json!({ "error": { "message": "INVALID_ID_TOKEN" } }).to_string()),
+            }
+        })
+        .await
+    }
+
+    #[test]
+    fn signing_out_everywhere_sets_a_new_password_with_a_fresh_sign_in() {
+        run(async {
+            let server = password_server("old correct horse").await;
+            let tokens = auth(&server)
+                .sign_out_everywhere("bruce@example.com", "old correct horse", "new battery staple")
+                .await
+                .unwrap();
+            assert_eq!((tokens.id_token.as_str(), tokens.refresh_token.as_str()), ("NEW-ID", "NEW-RT"));
+            let requests = server.requests();
+            let paths: Vec<_> = requests.iter().map(Request::path).collect();
+            assert_eq!(paths, ["/v1/accounts:signInWithPassword", "/v1/accounts:update"]);
+            let update: Value = serde_json::from_str(&requests[1].body).unwrap();
+            assert_eq!(update, json!({ "idToken": "OLD-ID", "password": "new battery staple", "returnSecureToken": true }));
+            assert!(requests.iter().all(|request| !request.target.contains("battery")), "no password in a URL");
+        });
+    }
+
+    #[test]
+    fn signing_out_everywhere_refuses_a_weak_or_unchanged_password_before_asking_firebase() {
+        run(async {
+            let server = password_server("old correct horse").await;
+            for (new, expected) in [("short", "at least 12"), ("old correct horse", "differ")] {
+                let error =
+                    format!("{:#}", auth(&server).sign_out_everywhere("bruce@example.com", "old correct horse", new).await.unwrap_err());
+                assert!(error.contains(expected), "{error}");
+            }
+            assert!(server.requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn signing_out_everywhere_with_a_wrong_password_changes_nothing() {
+        run(async {
+            let server = password_server("old correct horse").await;
+            let error = auth(&server)
+                .sign_out_everywhere("bruce@example.com", "a wrong password", "new battery staple")
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&AuthError::BadCredentials));
+            assert_eq!(server.requests().len(), 1, "no update after a failed sign-in");
         });
     }
 
