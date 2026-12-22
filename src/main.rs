@@ -19,6 +19,7 @@
 //!   keys (see [`keys`]),
 //! - `hermes remove <name or address>` (alias `rm`) removes a friend, a group,
 //!   or an address's saved app password and default-account setting,
+//! - `hermes` on its own runs the setup wizard the first time (see [`wizard`]),
 //! - `hermes sign-out [--everywhere]` signs out on this computer, or ends
 //!   every sign-in of the account by setting a new Hermes password.
 
@@ -46,10 +47,11 @@ mod testing;
 mod transport;
 mod view;
 mod watch;
+mod wizard;
 
 use std::cell::RefCell;
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -64,6 +66,14 @@ use crate::style::Style;
 const EARLIER_SHOWN: usize = 20;
 
 fn main() {
+    // `hermes` on its own: the setup wizard the first time, a short note after.
+    if std::env::args_os().len() == 1 {
+        if let Err(error) = first_run() {
+            eprintln!("error: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let cli = Cli::parse();
     if let Err(error) = run(cli) {
         eprintln!("error: {error:#}");
@@ -448,6 +458,91 @@ fn prompt_nickname(current: Option<&str>) -> Result<Option<String>> {
             Ok(name) => return Ok(Some(name)),
             Err(error) => println!("{error}"),
         }
+    }
+}
+
+/// Name of the Gmail filter file the wizard writes next to the settings.
+const FILTER_FILE: &str = "hermes-filter.xml";
+
+/// `hermes` with no command: runs the setup wizard when no account is set
+/// up yet, and otherwise says which account is in use and where to go next.
+fn first_run() -> Result<()> {
+    let config_path = config::config_path();
+    let mut settings = match &config_path {
+        Some(path) => Settings::load(path)?,
+        None => Settings::default(),
+    };
+    if let Some(account) = settings.account.clone() {
+        println!("Hermes is set up; your default account is {account}.");
+        println!("`hermes watch` opens the chat window, and `hermes --help` lists every command.");
+        return Ok(());
+    }
+    let mut steps = WizardSteps { settings: &mut settings, path: config_path.as_deref() };
+    wizard::run(&mut ConsolePrompt, &mut steps).map(drop)
+}
+
+/// The wizard's questions, in the terminal.
+struct ConsolePrompt;
+
+impl wizard::Prompt for ConsolePrompt {
+    fn ask(&mut self, question: &str) -> Result<Option<String>> {
+        print!("{question}");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
+    }
+
+    fn secret(&mut self, question: &str) -> Result<String> {
+        rpassword::prompt_password(question).context("could not read the password")
+    }
+
+    fn say(&mut self, text: &str) {
+        println!("{text}");
+    }
+}
+
+/// The wizard's work, done as `hermes setup` does it.
+struct WizardSteps<'a> {
+    settings: &'a mut Settings,
+    path: Option<&'a Path>,
+}
+
+impl wizard::Steps for WizardSteps<'_> {
+    fn firebase(&mut self, account: &str) -> Result<()> {
+        setup_firebase(account, None, true, self.settings, self.path)
+    }
+
+    fn check_gmail(
+        &mut self,
+        account: &str,
+        password: &str,
+    ) -> Result<std::result::Result<wizard::GmailCheck, wizard::GmailFailure>> {
+        let gmail = transport::GmailTransport::new(account, password.to_owned(), carrier::open_keys(account)?);
+        println!("Checking the Gmail login...");
+        Ok(runtime()?.block_on(gmail.check()))
+    }
+
+    fn save_gmail(&mut self, account: &str, password: &str, nickname_known: bool) -> Result<()> {
+        secrets::store(&secrets::entry_for(account)?, password)?;
+        println!("Saved the app password in the system keyring.");
+        let name = if nickname_known { None } else { prompt_nickname(self.settings.own_name())? };
+        remember_account(self.settings, account, name, true, self.path)
+    }
+
+    fn write_filter(&mut self, account: &str) -> Result<PathBuf> {
+        let file = match self.path {
+            Some(path) => path.with_file_name(FILTER_FILE),
+            None => PathBuf::from(FILTER_FILE),
+        };
+        if let Some(folder) = file.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(&file, wizard::filter_xml(account)?)
+            .with_context(|| format!("could not write {}", file.display()))?;
+        Ok(file)
     }
 }
 

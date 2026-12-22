@@ -24,6 +24,7 @@ use crate::config::{FALLBACK_FOLDER, HERMES_FOLDER, IMAP_HOST, IMAP_PORT, SMTP_H
 use crate::keys::Keys;
 use crate::message::{self, ChatMessage, OutgoingMessage};
 use crate::watch::{self, Backoff, WatchEvent};
+use crate::wizard::{GmailCheck, GmailFailure, GmailStep};
 
 /// Upper bound for connecting, the TLS handshake and each SMTP command.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -107,6 +108,34 @@ impl GmailTransport {
             ),
             other => OpenError::Network(anyhow!(other).context("IMAP login failed")),
         })
+    }
+
+    /// Logs in to IMAP and then SMTP, as reading and sending would, and
+    /// reports the first step that fails. Changes nothing in the mailbox.
+    pub async fn check(&self) -> std::result::Result<GmailCheck, GmailFailure> {
+        let fail = |step| move |error: anyhow::Error| GmailFailure { step, error };
+        let mut session = self.open_session().await.map_err(|error| match error {
+            OpenError::Rejected(error) => fail(GmailStep::ImapLogin)(error),
+            OpenError::Network(error) => fail(GmailStep::ImapConnect)(error),
+        })?;
+        let all_mail = find_all_mail(&mut session).await.is_some();
+        // The check is over either way; a failed goodbye changes nothing.
+        let _ = session.logout().await;
+        let mailer: AsyncSmtpTransport<Tokio1Executor> = AsyncSmtpTransport::<Tokio1Executor>::relay(SMTP_HOST)
+            .map_err(|error| fail(GmailStep::SmtpConnect)(anyhow!(error)))?
+            .port(SMTP_PORT)
+            .credentials(Credentials::new(self.account.clone(), self.password.clone()))
+            .timeout(Some(NETWORK_TIMEOUT))
+            .build();
+        match mailer.test_connection().await {
+            Ok(true) => Ok(GmailCheck { all_mail }),
+            Ok(false) => Err(fail(GmailStep::SmtpConnect)(anyhow!("the SMTP server did not answer"))),
+            // A refused login is an SMTP reply; anything else never got that far.
+            Err(error) if error.is_permanent() || error.is_transient() => {
+                Err(fail(GmailStep::SmtpLogin)(anyhow!(error).context("SMTP login failed")))
+            }
+            Err(error) => Err(fail(GmailStep::SmtpConnect)(anyhow!(error).context("could not reach the SMTP server"))),
+        }
     }
 
     /// Keeps one session in IDLE and reports new messages until the

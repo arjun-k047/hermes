@@ -37,6 +37,11 @@ const checks = [
   ['password: twelve characters', 'src/firebase.rs', 'new.chars().count() < MIN_PASSWORD_CHARS', 'false'],
   ['password: a new one differs', 'src/firebase.rs', 'if current == Some(new) {', 'if false {'],
   ['password: checked before Firebase is asked', 'src/cloud.rs', 'firebase::check_new_password(new, Some(current))?;', ''],
+  ['wizard: app passwords without spaces', 'src/wizard.rs', '.split_whitespace().collect();', '.to_string();'],
+  ['wizard: nothing saved when Gmail alone fails', 'src/wizard.rs', 'if !firebase {', 'if false {'],
+  ['wizard: the filter skips the inbox', 'src/wizard.rs', 'property("shouldArchive", "true"),', ''],
+  ['wizard: the filter is for the +hermes address', 'src/wizard.rs', 'let to = config::plus_address(&config::base_address(account))?;', 'let to = config::base_address(account);'],
+  ['wizard: quotes escaped in the filter', 'src/wizard.rs', `.replace('\\'', "&apos;")`, ''],
 ];
 
 const root = fileURLToPath(new URL('..', import.meta.url));
