@@ -14,6 +14,14 @@ the database rules.
 
 ### Added
 
+- A setup wizard: `hermes` on its own, before any account is set up, asks for
+  the address, sets up Hermes on Firebase and, if wanted, Gmail. For Gmail it
+  explains 2-Step Verification, app passwords and IMAP, logs in to IMAP and SMTP
+  before the app password is saved, names the step that failed, and writes
+  `hermes-filter.xml`, a Gmail filter that gives chat mail the Hermes label and
+  keeps it out of the inbox. Once an account is set up, `hermes` says which one
+  is the default.
+
 - `hermes sign-out` removes the Hermes sign-in from this computer, and
   `hermes sign-out --everywhere` ends every sign-in of the account by choosing a
   new Hermes password. Firebase cannot cancel one copied sign-in token on

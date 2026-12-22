@@ -33,8 +33,13 @@ For Gmail, as well or instead:
 ## Usage
 
 ```sh
-# Once: create your Hermes account (or sign in to it) with a Hermes password,
-# verify your address by email, and set the nickname others see
+# The first time: run Hermes on its own and answer its questions. It sets up
+# Hermes on Firebase, and Gmail if you want it (checking the login first and
+# writing a Gmail filter file). Afterwards it says which account is in use.
+hermes
+
+# Or set up step by step: create your Hermes account (or sign in to it) with a
+# Hermes password, verify your address by email, and set the nickname others see
 hermes setup --firebase you@example.com --name "Alice"
 
 # Optional: also use Gmail, for friends who are not on Hermes yet (asks for an
@@ -98,6 +103,7 @@ hermes delete-account
 
 | Command | Alias | Arguments and options | What it does |
 |---|---|---|---|
+| `hermes` | | | With no account set up yet, runs the setup wizard: your address, Hermes on Firebase, and optionally Gmail. For Gmail it explains 2-Step Verification, app passwords and IMAP, logs in to IMAP and SMTP before saving anything and names the step that failed, and writes `hermes-filter.xml` next to the settings for Gmail's Import filters. Once an account is set up, it says which one is the default. |
 | `hermes setup` | | `[ADDRESS] [--name NICKNAME] [--firebase] [--default]` | With `--firebase`, signs up or signs in to Hermes on Firebase and verifies the address by email; without it, saves a Gmail app password. Either way remembers the address and its nickname (asked for if `--name` is not given). The first account set up becomes the default; `--default` makes a later one the default. |
 | `hermes send` | `s` | `[--plain] RECIPIENTS MESSAGE...` | Sends one message, encrypted; recipients are nicknames, group names or addresses, separated by commas. `--plain`, before the recipients, sends readable text. |
 | `hermes verify` | | `FRIEND` | Shows the safety number for a friend and asks whether it is the same on their side. |
