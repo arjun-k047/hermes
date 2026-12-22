@@ -247,13 +247,13 @@ node scripts/check-rules.mjs <java> <emulator.jar>   # the database rules on Goo
 
 Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
-- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender; **0.7** hybrid post-quantum end-to-end encryption.
+- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender; **0.7** hybrid post-quantum end-to-end encryption; **0.8.0-alpha.1** (pre-release) `hermes sign-out --everywhere`, 12-character Hermes passwords and a warning on mail whose sender Gmail did not confirm.
 
 Planned, in order. Security comes first, ranked by who could use the gap and what they would gain:
 
 | Version | What | Why at this place |
 |---|---|---|
-| 0.8 | Sign-in and sender checks: sign out everywhere, the API key restricted to the calls Hermes makes, a longer minimum password, and a warning on mail whose sender Gmail could not verify | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |
+| 0.8 | Sign-in and sender checks: in the 0.8.0-alpha.1 pre-release except the API key restriction, a setting in the Firebase project that is not made yet | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |
 | 0.9 | A setup wizard: `hermes` alone guides a first-time user; for Gmail it checks the login and writes a ready filter | |
 | 0.10 | A full-screen terminal chat view: chat list, open chat and prompt | |
 | 0.11 | Published Linux release builds next to the Windows ones, with one checksums file | |

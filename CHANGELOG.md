@@ -6,6 +6,12 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0-alpha.1] - 2026-12-22
+
+A pre-release: the new sign-in commands have passed the automated tests but
+have not yet been tried against the live Firebase project. Nothing changes in
+the database rules.
+
 ### Added
 
 - `hermes sign-out` removes the Hermes sign-in from this computer, and
