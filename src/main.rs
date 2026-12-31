@@ -34,6 +34,7 @@ mod console;
 mod contacts;
 mod firebase;
 mod history;
+mod history_key;
 mod invite;
 mod keys;
 mod message;
@@ -59,6 +60,7 @@ use clap::Parser;
 use crate::carrier::{Carrier, Delivery};
 use crate::cli::{Cli, Command, KeyAction};
 use crate::config::Settings;
+use crate::history_key::HistoryKey;
 use crate::message::OutgoingMessage;
 use crate::style::Style;
 
@@ -102,6 +104,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Group { name, members } => return group(name, members, &mut settings, path),
         Command::Ignore { address } => return ignore(address, &mut settings, path),
+        Command::Key { action: KeyAction::Export { history: true } } => return export_history_key(),
+        Command::Key { action: KeyAction::Import { history: true } } => return import_history_key(path),
         Command::Friends => {
             view::friends_listing(&settings).iter().for_each(|line| println!("{line}"));
             return Ok(());
@@ -122,7 +126,7 @@ fn run(cli: Cli) -> Result<()> {
             runtime()?.block_on(send(&account, &settings, to, &Command::message_text(message), *plain))
         }
         Command::Verify { friend } => runtime()?.block_on(verify(&account, &settings, friend)),
-        Command::Key { action } => runtime()?.block_on(key(&account, &settings, *action)),
+        Command::Key { action } => runtime()?.block_on(key(&account, &settings, action)),
         Command::Inbox { limit } => runtime()?.block_on(inbox(&account, &settings, *limit)),
         Command::Watch { quiet, all } => runtime()?.block_on(watch(&account, &settings, path, !*quiet, *all)),
         Command::Invite => {
@@ -927,11 +931,40 @@ fn print_opened(opened: &[message::ChatMessage], settings: &Settings, account: &
     }
 }
 
+/// Prints the key of the message history on this computer, for a backup.
+fn export_history_key() -> Result<()> {
+    let Some(key) = HistoryKey::load(&secrets::history_entry()?)? else {
+        bail!("there is no history key on this computer yet; Hermes makes one when it first opens the message history");
+    };
+    eprintln!(
+        "This is the key of the message history on this computer. Anyone who has it and a copy of {} can read your \
+         messages; without it nobody can, not even you. Keep it somewhere safe, away from copies of that file. \
+         `hermes key import --history` takes it back.",
+        history::HISTORY_FILE
+    );
+    println!("{}", *key.to_text());
+    Ok(())
+}
+
+/// Saves a history key printed by [`export_history_key`], if it opens the
+/// history that is here.
+fn import_history_key(settings: Option<&Path>) -> Result<()> {
+    let Some(settings) = settings else {
+        bail!("no user configuration folder found, so there is no message history");
+    };
+    let text = rpassword::prompt_password("Key from `hermes key export --history` (not shown): ");
+    let text = zeroize::Zeroizing::new(text.context("could not read the key")?);
+    let key = HistoryKey::from_text(&text)?;
+    history::import_key(&settings.with_file_name(history::HISTORY_FILE), &secrets::history_entry()?, &key)?;
+    println!("The history key is saved in the system keyring.");
+    Ok(())
+}
+
 /// Prints, imports or replaces the encryption key of `account`.
-async fn key(account: &str, settings: &Settings, action: KeyAction) -> Result<()> {
+async fn key(account: &str, settings: &Settings, action: &KeyAction) -> Result<()> {
     let carrier = Carrier::open(account, settings)?;
     match action {
-        KeyAction::Export => {
+        KeyAction::Export { .. } => {
             let identity = carrier.identity().await?;
             eprintln!(
                 "This is the secret key of {account}. Anyone who has it can read your messages and write in your name, \
@@ -939,7 +972,7 @@ async fn key(account: &str, settings: &Settings, action: KeyAction) -> Result<()
             );
             println!("{}", *identity.to_text());
         }
-        KeyAction::Import => {
+        KeyAction::Import { .. } => {
             let text = rpassword::prompt_password("Key from `hermes key export` (not shown): ");
             let text = zeroize::Zeroizing::new(text.context("could not read the key")?);
             let opened = carrier.import_keys(&seal::Identity::from_text(&text)?).await?;

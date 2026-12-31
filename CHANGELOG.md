@@ -6,6 +6,25 @@ All notable changes to Hermes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-31
+
+Nothing changes in the database rules or for friends on 0.7 to 0.9.
+
+### Added
+
+- The message history on this computer (`history.db`) is encrypted, with
+  XChaCha20-Poly1305 and a random 256-bit key from the system keyring, which also
+  holds against a quantum computer. An existing history is encrypted the first
+  time it is opened. What stays visible is in `docs/encryption.md`.
+- `hermes key export --history` prints the key of the history for a backup, and
+  `hermes key import --history` takes it back. Without the key a copy of the file
+  cannot be read.
+
+### Changed
+
+- Hermes before this version cannot open the history any more. To be able to go
+  back, copy `history.db` before updating.
+
 ## [0.9.0] - 2026-12-22
 
 First published as 0.9.0-alpha.1, with the same code. The Firebase part of the

@@ -107,7 +107,7 @@ hermes delete-account
 | `hermes setup` | | `[ADDRESS] [--name NICKNAME] [--firebase] [--default]` | With `--firebase`, signs up or signs in to Hermes on Firebase and verifies the address by email; without it, saves a Gmail app password. Either way remembers the address and its nickname (asked for if `--name` is not given). The first account set up becomes the default; `--default` makes a later one the default. |
 | `hermes send` | `s` | `[--plain] RECIPIENTS MESSAGE...` | Sends one message, encrypted; recipients are nicknames, group names or addresses, separated by commas. `--plain`, before the recipients, sends readable text. |
 | `hermes verify` | | `FRIEND` | Shows the safety number for a friend and asks whether it is the same on their side. |
-| `hermes key` | | `export`, `import` or `reset` | Prints your secret key, takes one printed on another computer, or makes a new one. |
+| `hermes key` | | `export [--history]`, `import [--history]` or `reset` | Prints your secret key, takes one printed on another computer, or makes a new one. `export --history` and `import --history` do the same with the key of the message history on this computer. |
 | `hermes inbox` | `i` | `[-n COUNT]` | Lists the most recent chat messages (20 by default). |
 | `hermes watch` | `w` | `[--quiet / -q]` | Opens the chat window (see below). |
 | `hermes add` | | `NICKNAME ADDRESS [--no-hello]` | Saves a friend and sends them an invitation, or changes an existing friend's address. |
@@ -219,7 +219,7 @@ How it works, the data layout and the security rules: [docs/firebase.md](docs/fi
 - Chat is end-to-end encrypted (see [Encryption](#encryption)). Google and the owner of the Firebase project can still see who writes to whom and when, and an invitation's nickname and address. If your key is stolen, recorded messages to you can be read with it.
 - Your encryption key is in the system keyring under the service name `hermes-keys`. `hermes remove` and `hermes delete-account` leave it there; `hermes key reset` replaces it.
 - All connections use TLS: IMAP and SMTP with implicit TLS, and HTTPS to Firebase; the HTTP client refuses plain HTTP. Firebase takes the sign-in token as part of the request address, so Hermes leaves addresses out of the errors it shows.
-- Firebase holds a message only until the recipient's Hermes collects it; then it is saved on their computer and deleted from the database. A chat request waits there until it is answered. The history file, `history.db` in the settings folder, holds your messages as readable text; other ordinary users of the computer cannot open it.
+- Firebase holds a message only until the recipient's Hermes collects it; then it is saved on their computer and deleted from the database. A chat request waits there until it is answered. The history file, `history.db` in the settings folder, is encrypted with a key of its own, in the system keyring under the service name `hermes-history`. A copy of the file alone shows no text, names or friends' addresses; a program running as you can still read it. If the key is lost, so is the history: `hermes key export --history` prints it for a backup.
 - Planned work on these and other known gaps is ranked in the [Roadmap](#roadmap).
 
 ## Building
@@ -253,7 +253,7 @@ node scripts/check-rules.mjs <java> <emulator.jar>   # the database rules on Goo
 
 Done so far (details in [CHANGELOG.md](CHANGELOG.md)):
 
-- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender; **0.7** hybrid post-quantum end-to-end encryption; **0.8** `hermes sign-out --everywhere`, 12-character Hermes passwords and a warning on mail whose sender Gmail did not confirm; **0.9** a setup wizard.
+- **0.1** sending and reading over Gmail; **0.2** the live chat window, friends and groups; **0.3** invitations and the accept list; **0.4** colour; **0.5** Hermes on Firebase, `/r`, several accounts on one computer and `hermes delete-account`; **0.5.1** security and reliability fixes; **0.5.2** stricter database rules; **0.6** messages deleted from Firebase once delivered, history only on your computer, one waiting invitation per sender; **0.7** hybrid post-quantum end-to-end encryption; **0.8** `hermes sign-out --everywhere`, 12-character Hermes passwords and a warning on mail whose sender Gmail did not confirm; **0.9** a setup wizard; **0.10** the message history on your computer encrypted.
 
 Planned, in order. Security comes first, ranked by who could use the gap and what they would gain:
 
@@ -261,8 +261,8 @@ Planned, in order. Security comes first, ranked by who could use the gap and wha
 |---|---|---|
 | 0.8 | Sign-in and sender checks: released in 0.8.0 except the API key restriction, a setting in the Firebase project that is not made yet | These need a stolen token, a guessed password or a forged mail, so they affect fewer people than the rows above |
 | 0.9 | A setup wizard: released in 0.9.0; still to do is a run by a new user with a real Gmail account | |
-| 0.10 | A full-screen terminal chat view: chat list, open chat and prompt | |
-| 0.11 | Published Linux release builds next to the Windows ones, with one checksums file | |
+| 0.11 | A full-screen terminal chat view: chat list, open chat and prompt | |
+| 0.12 | Published Linux release builds next to the Windows ones, with one checksums file | |
 | 1.0 | Hermes 1: everything above tested with friends on Windows and Linux | |
 | 2.0 | Hermes 2: an optional real-time relay on a phone, with Firebase and email as the fallback | |
 

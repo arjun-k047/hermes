@@ -44,6 +44,9 @@ pub const FIREBASE_KEYRING_SERVICE: &str = "hermes-firebase";
 /// Service name under which the encryption key is stored in the OS keyring.
 pub const KEYS_KEYRING_SERVICE: &str = "hermes-keys";
 
+/// Service name under which the key of the message history is stored in the OS keyring.
+pub const HISTORY_KEYRING_SERVICE: &str = "hermes-history";
+
 /// Plus-address tag that routes chat mail to the Hermes label.
 pub const PLUS_TAG: &str = "hermes";
 

@@ -156,9 +156,19 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, Subcommand, PartialEq, Eq)]
 pub enum KeyAction {
     /// Print your secret key, to use this account on another computer too.
-    Export,
+    Export {
+        /// Print the key of the message history on this computer instead, to
+        /// keep with a backup.
+        #[arg(long)]
+        history: bool,
+    },
     /// Use the key printed by `hermes key export` on your other computer.
-    Import,
+    Import {
+        /// Take back the key of the message history, printed by `hermes key
+        /// export --history`.
+        #[arg(long)]
+        history: bool,
+    },
     /// Make a new key. Friends are warned that it changed.
     Reset,
 }
@@ -227,9 +237,16 @@ mod tests {
     #[test]
     fn parses_key_commands() {
         assert_eq!(parse(&["hermes", "verify", "peter"]).command, Command::Verify { friend: "peter".into() });
-        for (name, action) in [("export", KeyAction::Export), ("import", KeyAction::Import), ("reset", KeyAction::Reset)] {
-            assert_eq!(parse(&["hermes", "key", name]).command, Command::Key { action });
+        for (arguments, action) in [
+            (&["export"][..], KeyAction::Export { history: false }),
+            (&["export", "--history"], KeyAction::Export { history: true }),
+            (&["import"], KeyAction::Import { history: false }),
+            (&["import", "--history"], KeyAction::Import { history: true }),
+            (&["reset"], KeyAction::Reset),
+        ] {
+            assert_eq!(parse(&[&["hermes", "key"], arguments].concat()).command, Command::Key { action });
         }
+        assert!(Cli::try_parse_from(["hermes", "key", "reset", "--history"]).is_err());
         assert!(Cli::try_parse_from(["hermes", "key"]).is_err());
     }
 

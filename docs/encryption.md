@@ -2,7 +2,8 @@
 
 Status: built for 0.7. The encryption itself is in `src/seal.rs`, the keys are
 managed in `src/keys.rs`, and `src/cloud.rs` and `src/transport.rs` use both for
-Firebase and Gmail.
+Firebase and Gmail. The history on your computer is encrypted separately, by
+`src/history_key.rs`; see [The history on your computer](#the-history-on-your-computer).
 
 Nobody outside this project has reviewed the design or the code. The `ml-kem`
 crate says it has never been independently audited, which is one reason it is
@@ -27,7 +28,9 @@ What it does not protect:
   it is delivered; Gmail does not.
 - **A stolen recipient's key** also lets the thief write to that person in the
   name of others. It does not let them write to anybody else.
-- **The messages on your computer.** `history.db` is readable text.
+- **The messages on your computer from programs you run.** `history.db` is
+  encrypted, but its key is in the system keyring, which opens for everything
+  that runs as you.
 - **Invitations and their acceptance.** Their text is written by Hermes and is
   the same for everyone, apart from the sender's nickname and address.
 - **Proof for others.** Both people can compute the key of a message, so the
@@ -116,6 +119,45 @@ another key from a damaged one.
 A mail has one such line for each recipient and one for the sender, who reads
 their own mail back from the mailbox, after a first line that says what it is.
 
+## The history on your computer
+
+Messages that came through Firebase are kept in `history.db`, next to the
+settings file. Each one is encrypted with a random 256-bit key, which is in the
+system keyring under the service name `hermes-history` and is shared by the
+accounts on the computer:
+
+```text
+nonce           24 random bytes
+context         "hermes history v1" || account || sender's uid || message ID,
+                  the last three each with its length in front (8 bytes, big-endian)
+stored          nonce || XChaCha20-Poly1305(key, nonce, message, context)
+```
+
+**Against a quantum computer.** What a quantum computer breaks is the key
+exchange of today, and there is none here: the key is made and used on the same
+computer. Searching for a 256-bit key takes a quantum computer about 2^128 steps
+(Grover's algorithm). ML-KEM would add nothing, because its secret key would be
+in the same keyring.
+
+| Who | What they can do |
+|---|---|
+| Someone with a copy of `history.db`: a backup, a synced folder, a disk taken out of the computer | See your own addresses, the user IDs of senders, and the time, direction, kind and rough length of each message. Not the text, names, groups or the addresses of others. |
+| The same, changing the file | Delete a message, or change its time or kind in the list. A changed text, or one moved to another sender, does not open and is not shown. |
+| Someone with the file and the keyring: a program running as you, or a whole disk whose Windows password they know | Read everything. |
+
+Without the key nobody can read the history, you included. `hermes key export
+--history` prints it for a backup and `hermes key import --history` takes it
+back. It is needed when the file is moved to another computer. `hermes key reset`
+does not touch it. When the key is missing or another one is there, Hermes says so
+and changes nothing.
+
+**A history from before 0.10** is encrypted the first time it is opened, in one
+transaction: every message is checked to open again before the readable ones are
+dropped, and if anything fails the file stays as it was. Afterwards the file holds
+no readable message, but copies made earlier still do, and so may parts of the
+disk that the file system has freed. Disk encryption such as BitLocker covers
+those. An older Hermes cannot open the file any more.
+
 ## Sending without encryption
 
 Chat is never sent as readable text by itself. When one recipient has no key, or
@@ -132,7 +174,7 @@ same attacks run with every `cargo test`. `scripts/break-checks.mjs` removes one
 security check at a time and fails unless a test notices.
 `scripts/check-rules.mjs` runs the security rules on Google's database emulator.
 
-`cargo test -- seal:: keys::` covers both modules. `the_format_is_the_documented_one`
+`cargo test -- seal:: keys:: history` covers these modules. `the_format_is_the_documented_one`
 computes the key of a message again from the description above, so this page and
 the code cannot drift apart unnoticed. The security rules for `/keys` and for the
 length of sealed messages are tested with the others (see

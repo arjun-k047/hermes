@@ -1,16 +1,17 @@
 //! Secret storage in the operating system keyring: the Gmail app password,
-//! the Firebase refresh token and the encryption key (see [`crate::keys`]),
-//! each under its own service name.
+//! the Firebase refresh token, the encryption key (see [`crate::keys`]) and the
+//! key of the message history (see [`crate::history_key`]), each under its own
+//! service name.
 //!
 //! They live only in the keyring (Windows Credential Manager or the Secret
-//! Service on Linux) and are never written to a file. Only the encryption key
-//! is ever printed, by `hermes key export`. The Firebase password itself is not stored at all: signing in once gives a
-//! refresh token, which is what Hermes keeps.
+//! Service on Linux) and are never written to a file. Only the two keys are ever
+//! printed, by `hermes key export`. The Firebase password itself is not stored
+//! at all: signing in once gives a refresh token, which is what Hermes keeps.
 
 use anyhow::{Result, bail};
 use keyring::Entry;
 
-use crate::config::{FIREBASE_KEYRING_SERVICE, KEYRING_SERVICE, KEYS_KEYRING_SERVICE};
+use crate::config::{FIREBASE_KEYRING_SERVICE, HISTORY_KEYRING_SERVICE, KEYRING_SERVICE, KEYS_KEYRING_SERVICE};
 
 /// Removes the spaces Google shows inside a 16-character app password.
 pub fn normalize_app_password(input: &str) -> String {
@@ -40,6 +41,12 @@ pub fn firebase_entry_for(account: &str) -> Result<Entry> {
 /// Returns the keyring entry that holds the encryption key of `account`.
 pub fn identity_entry_for(account: &str) -> Result<Entry> {
     Ok(Entry::new(KEYS_KEYRING_SERVICE, account)?)
+}
+
+/// Returns the keyring entry that holds the key of the message history, which
+/// all accounts on this computer share.
+pub fn history_entry() -> Result<Entry> {
+    Ok(Entry::new(HISTORY_KEYRING_SERVICE, "history")?)
 }
 
 /// Stores a Firebase refresh token in `entry`.

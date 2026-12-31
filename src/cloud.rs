@@ -225,7 +225,7 @@ impl Cloud {
         let Some(settings) = crate::config::config_path() else {
             bail!("no user configuration folder found, so there is nowhere to keep messages");
         };
-        let history = History::open(&settings.with_file_name(history::HISTORY_FILE))?;
+        let history = History::open(&settings.with_file_name(history::HISTORY_FILE), &secrets::history_entry()?)?;
         Ok(Some(Self {
             auth: Auth::new(config.clone())?,
             stream_http: http_client(true)?,
@@ -1002,10 +1002,11 @@ pub(crate) mod tests {
             let server = holding("inbox", json!({ "-Na": at("precious", 1) })).await;
             let path = std::env::temp_dir().join(format!("hermes-test-full-{}", now_millis())).join("history.db");
             let mut full = cloud(&server);
-            full.history = Mutex::new(History::open(&path).unwrap());
+            let entry = crate::history_key::tests::empty_entry();
+            full.history = Mutex::new(History::open(&path, &entry).unwrap());
             let other = rusqlite::Connection::open(&path).unwrap();
             other
-                .execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+                .execute_batch("CREATE TRIGGER full BEFORE INSERT ON sealed BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
                 .unwrap();
             let error = format!("{:#}", full.collect().await.unwrap_err());
             assert!(error.contains("disk full"), "{error}");
@@ -1013,7 +1014,7 @@ pub(crate) mod tests {
                 Reply::ok(if request.method == "GET" { put("/-Na", json!(at("precious", 1))) } else { "null".into() })
             })
             .await;
-            let streaming = Cloud { history: Mutex::new(History::open(&path).unwrap()), ..cloud(&stream) };
+            let streaming = Cloud { history: Mutex::new(History::open(&path, &entry).unwrap()), ..cloud(&stream) };
             let mut messages = 0;
             let mut on_event = |event: WatchEvent<'_>| messages += usize::from(matches!(event, WatchEvent::Message(_)));
             assert!(streaming.stream_once(&mut 0, &mut Backoff::new(), &mut on_event).await.is_err());
